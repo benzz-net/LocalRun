@@ -101,12 +101,22 @@ jobs:
 
           unzip -q "$TMP_NODE_DIR/node-22-android-arm64.zip" -d "$TMP_NODE_DIR/extracted"
 
-          NODE_BIN="$(find "$TMP_NODE_DIR/extracted" -type f \( -name 'node.bin' -o -name 'node' \) | head -n 1)"
-          LIBCXX_SO="$(find "$TMP_NODE_DIR/extracted" -type f -name 'libc++_shared.so' | head -n 1)"
+          # Release artifact dibungkus satu lapis ZIP tambahan
+          INNER_ZIP="$(find "$TMP_NODE_DIR/extracted" -maxdepth 2 -type f -name '*.zip' | head -n 1 || true)"
+          if [ -n "${INNER_ZIP}" ]; then
+            echo "Extracting nested archive: ${INNER_ZIP}"
+            unzip -q -o "$INNER_ZIP" -d "$TMP_NODE_DIR/extracted_inner"
+            SEARCH_DIR="$TMP_NODE_DIR/extracted_inner"
+          else
+            SEARCH_DIR="$TMP_NODE_DIR/extracted"
+          fi
+
+          NODE_BIN="$(find "$SEARCH_DIR" -type f \( -name 'node.bin' -o -name 'node' \) | head -n 1 || true)"
+          LIBCXX_SO="$(find "$SEARCH_DIR" -type f -name 'libc++_shared.so' | head -n 1 || true)"
 
           if [ -z "${NODE_BIN}" ] || [ ! -f "${NODE_BIN}" ]; then
             echo "ERROR: Binary Node.js tidak ditemukan di dalam node-22-android-arm64.zip" >&2
-            find "$TMP_NODE_DIR/extracted" -maxdepth 5 >&2
+            find "$SEARCH_DIR" -maxdepth 5 >&2
             exit 1
           fi
           if [ -z "${LIBCXX_SO}" ] || [ ! -f "${LIBCXX_SO}" ]; then
