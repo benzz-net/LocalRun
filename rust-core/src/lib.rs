@@ -127,7 +127,7 @@ fn error_patterns() -> &'static ErrorPatterns {
             r"(?:file://)?([A-Za-z0-9_./\\-]+\.(?:js|mjs|cjs|ts|json)):(\d+)",
         )
         .expect("valid file_line_only regex"),
-        baileys_status_code: Regex::new(r"(?i)status(?:Code)?[\"']?\s*[:=]\s*(\d{3})")
+        baileys_status_code: Regex::new(r#"(?i)status(?:Code)?["']?\s*[:=]\s*(\d{3})"#)
             .expect("valid baileys_status_code regex"),
     })
 }
