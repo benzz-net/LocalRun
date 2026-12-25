@@ -694,13 +694,15 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        val args = parseNpmInstallArgs(rawCommand.trim())
-        if (args == null) {
+        val parsedArgs = parseNpmInstallArgs(rawCommand.trim())
+        if (parsedArgs == null) {
             val msg = "Format perintah: npm install atau npm install <nama-paket>"
             RunnerForegroundService.emitLog(RunnerForegroundService.LogSource.STDERR, msg)
             showToast(msg, true)
             return
         }
+
+        val args = appendSafeNpmInstallFlags(parsedArgs)
 
         lifecycleScope.launch {
             val (nodeBinary, npmCli) = withContext(Dispatchers.IO) {
@@ -709,6 +711,9 @@ class MainActivity : ComponentActivity() {
                 if (npm == null) {
                     ensureNodeAndNpmRuntimeReady()
                     npm = locateNpmCliScript()
+                }
+                if (node != null && npm != null) {
+                    patchPackageJsonForAndroid(active.rootDir, args)
                 }
                 node to npm
             }
@@ -745,6 +750,215 @@ class MainActivity : ComponentActivity() {
                 isOneShot = true
             )
         }
+    }
+
+    private fun appendSafeNpmInstallFlags(baseArgs: List<String>): List<String> {
+        val result = baseArgs.toMutableList()
+        if (result.none { it == "--no-audit" || it == "--audit=false" }) {
+            result.add("--no-audit")
+        }
+        if (result.none { it == "--no-fund" || it == "--fund=false" }) {
+            result.add("--no-fund")
+        }
+        if (result.none { it == "--no-update-notifier" || it == "--update-notifier=false" }) {
+            result.add("--no-update-notifier")
+        }
+        return result
+    }
+
+    private fun patchPackageJsonForAndroid(projectRootDir: String, npmArgs: List<String>) {
+        val rootDir = File(projectRootDir)
+        if (!rootDir.isDirectory) return
+
+        val argsMentionBaileys = npmArgs.any { arg ->
+            arg.contains("baileys", ignoreCase = true)
+        }
+        val packageJsonFile = File(rootDir, "package.json")
+
+        if (!packageJsonFile.isFile) {
+            if (argsMentionBaileys) {
+                runCatching {
+                    val minimal = JSONObject().apply {
+                        put("name", sanitizeFileName(rootDir.name).lowercase(Locale.US).replace('_', '-'))
+                        put("private", true)
+                        put(
+                            "overrides",
+                            JSONObject().apply {
+                                put("libsignal", LIBSIGNAL_TARBALL_URL)
+                            }
+                        )
+                    }
+                    packageJsonFile.writeText(minimal.toString(2) + "\n", Charsets.UTF_8)
+                    RunnerForegroundService.emitLog(
+                        RunnerForegroundService.LogSource.SYSTEM,
+                        "Auto-patch libsignal ke tarball HTTPS agar tidak butuh git."
+                    )
+                }.onFailure { err ->
+                    RunnerForegroundService.emitLog(
+                        RunnerForegroundService.LogSource.STDERR,
+                        "Gagal menyiapkan overrides package.json: ${err.message}"
+                    )
+                }
+            }
+            return
+        }
+
+        val originalText = runCatching { packageJsonFile.readText(Charsets.UTF_8) }.getOrNull() ?: return
+        val json = try {
+            JSONObject(originalText)
+        } catch (err: Exception) {
+            RunnerForegroundService.emitLog(
+                RunnerForegroundService.LogSource.STDERR,
+                "package.json tidak valid sehingga auto-patch dilewati: ${err.message}"
+            )
+            return
+        }
+
+        var modified = false
+        var hasBaileysDep = argsMentionBaileys
+        val depSections = listOf("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+
+        for (sectionName in depSections) {
+            val section = json.optJSONObject(sectionName) ?: continue
+            val keys = section.keys().asSequence().toList()
+            for (depName in keys) {
+                if (depName.contains("baileys", ignoreCase = true)) {
+                    hasBaileysDep = true
+                }
+                val spec = section.opt(depName) as? String ?: continue
+                if (isGitDependencySpec(spec)) {
+                    val tarballUrl = convertGitSpecToGithubTarball(spec)
+                    if (tarballUrl != null) {
+                        section.put(depName, tarballUrl)
+                        modified = true
+                        RunnerForegroundService.emitLog(
+                            RunnerForegroundService.LogSource.SYSTEM,
+                            "Auto-patch '$depName' dari git ke tarball HTTPS: $tarballUrl"
+                        )
+                    } else {
+                        RunnerForegroundService.emitLog(
+                            RunnerForegroundService.LogSource.SYSTEM,
+                            "Peringatan: dependensi '$depName' memakai URL git ($spec) yang tidak bisa dikonversi otomatis — Android tidak menyediakan binary git."
+                        )
+                    }
+                }
+            }
+        }
+
+        // Periksa overrides yang sudah ada apakah masih memuat URL git
+        val existingOverrides = json.optJSONObject("overrides")
+        if (existingOverrides != null) {
+            val overrideKeys = existingOverrides.keys().asSequence().toList()
+            for (key in overrideKeys) {
+                val spec = existingOverrides.opt(key) as? String ?: continue
+                if (isGitDependencySpec(spec)) {
+                    val tarballUrl = convertGitSpecToGithubTarball(spec)
+                    if (tarballUrl != null) {
+                        existingOverrides.put(key, tarballUrl)
+                        modified = true
+                        RunnerForegroundService.emitLog(
+                            RunnerForegroundService.LogSource.SYSTEM,
+                            "Auto-patch override '$key' ke tarball HTTPS: $tarballUrl"
+                        )
+                    }
+                }
+            }
+        }
+
+        if (hasBaileysDep) {
+            val overridesObj = existingOverrides ?: JSONObject().also { json.put("overrides", it) }
+            val currentLibsignal = overridesObj.opt("libsignal") as? String
+            val needsLibsignalPatch = currentLibsignal.isNullOrBlank() ||
+                isGitDependencySpec(currentLibsignal) ||
+                !currentLibsignal.startsWith("https://", ignoreCase = true)
+
+            if (needsLibsignalPatch) {
+                overridesObj.put("libsignal", LIBSIGNAL_TARBALL_URL)
+                modified = true
+                RunnerForegroundService.emitLog(
+                    RunnerForegroundService.LogSource.SYSTEM,
+                    "Auto-patch libsignal ke tarball HTTPS agar tidak butuh git."
+                )
+            }
+        }
+
+        if (modified) {
+            runCatching {
+                packageJsonFile.writeText(json.toString(2) + "\n", Charsets.UTF_8)
+            }.onFailure { err ->
+                RunnerForegroundService.emitLog(
+                    RunnerForegroundService.LogSource.STDERR,
+                    "Gagal menyimpan auto-patch package.json: ${err.message}"
+                )
+            }
+        }
+
+        // Jika package-lock.json lama masih memuat URL git+ssh / libsignal-node.git,
+        // pindahkan ke .bak agar npm resolve ulang memakai overrides tarball HTTPS
+        val lockFile = File(rootDir, "package-lock.json")
+        if (lockFile.isFile) {
+            val hasStaleGitLock = runCatching {
+                val lockText = lockFile.readText(Charsets.UTF_8)
+                lockText.contains("git+ssh://", ignoreCase = true) ||
+                    lockText.contains("ssh://git@", ignoreCase = true) ||
+                    lockText.contains("libsignal-node.git", ignoreCase = true) ||
+                    lockText.contains("git+https://github.com/", ignoreCase = true) ||
+                    lockText.contains("git://github.com/", ignoreCase = true)
+            }.getOrDefault(false)
+
+            if (hasStaleGitLock) {
+                val backupLock = File(rootDir, "package-lock.json.bak")
+                runCatching {
+                    if (backupLock.exists()) backupLock.delete()
+                    if (lockFile.renameTo(backupLock)) {
+                        RunnerForegroundService.emitLog(
+                            RunnerForegroundService.LogSource.SYSTEM,
+                            "package-lock.json lama mengandung git+ssh — dicadangkan ke package-lock.json.bak agar overrides HTTPS dipakai."
+                        )
+                    } else {
+                        RunnerForegroundService.emitLog(
+                            RunnerForegroundService.LogSource.SYSTEM,
+                            "Peringatan: package-lock.json mengandung git+ssh; hapus manual jika npm masih memanggil git."
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun isGitDependencySpec(rawSpec: String): Boolean {
+        val lower = rawSpec.trim().lowercase(Locale.US)
+        return lower.startsWith("git+ssh://") ||
+            lower.startsWith("ssh://git@") ||
+            lower.startsWith("git+https://") ||
+            lower.startsWith("git+http://") ||
+            lower.startsWith("git://") ||
+            lower.startsWith("github:")
+    }
+
+    private fun convertGitSpecToGithubTarball(rawSpec: String): String? {
+        val spec = rawSpec.trim()
+        if (spec.contains("semver:", ignoreCase = true)) {
+            return null
+        }
+
+        val match = GITHUB_GIT_SPEC_REGEX.find(spec)
+            ?: GITHUB_SHORTHAND_REGEX.find(spec)
+            ?: return null
+
+        val owner = match.groupValues[1]
+        val repo = match.groupValues[2].removeSuffix(".git")
+        val rawRef = match.groupValues.getOrNull(3)?.trim().orEmpty()
+
+        if (owner.equals("whiskeysockets", ignoreCase = true) &&
+            repo.equals("libsignal-node", ignoreCase = true) &&
+            rawRef.isEmpty()
+        ) {
+            return LIBSIGNAL_TARBALL_URL
+        }
+
+        val targetRef = if (rawRef.isEmpty()) "HEAD" else rawRef
+        return "https://codeload.github.com/$owner/$repo/tar.gz/$targetRef"
     }
 
     private fun parseNpmInstallArgs(command: String): List<String>? {
@@ -1505,6 +1719,17 @@ class MainActivity : ComponentActivity() {
         private const val KEY_DARK_THEME = "dark_theme_enabled"
         private const val KEY_WAKELOCK = "wakelock_enabled"
         private const val KEY_AUTO_RESTART = "auto_restart_enabled"
+
+        private const val LIBSIGNAL_TARBALL_URL =
+            "https://codeload.github.com/whiskeysockets/libsignal-node/tar.gz/refs/heads/master"
+        private val GITHUB_GIT_SPEC_REGEX = Regex(
+            "^(?:git\\+ssh://(?:git@)?|ssh://(?:git@)?|git\\+https://|git\\+http://|git://)github\\.com[/:]([^/#]+)/([^/#]+?)(?:\\.git)?(?:#(.+))?$",
+            RegexOption.IGNORE_CASE
+        )
+        private val GITHUB_SHORTHAND_REGEX = Regex(
+            "^github:([^/#]+)/([^/#]+?)(?:\\.git)?(?:#(.+))?$",
+            RegexOption.IGNORE_CASE
+        )
 
         private val ZIP_MIME_TYPES = arrayOf(
             "application/zip",

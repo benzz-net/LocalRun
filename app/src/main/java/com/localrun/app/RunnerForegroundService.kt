@@ -1188,12 +1188,24 @@ class RunnerForegroundService : Service() {
                     .redirectErrorStream(false)
 
                 val env = builder.environment()
-                // Arahkan HOME ke filesDir aplikasi agar npm/bot memiliki folder home writable
-                env["HOME"] = config.homeDir?.takeIf { it.isNotBlank() } ?: workDir.absolutePath
+                // Arahkan HOME, XDG, dan TMP ke folder internal writable agar tidak kena EACCES
+                val resolvedHome = config.homeDir?.takeIf { it.isNotBlank() } ?: workDir.absolutePath
+                val homeFile = File(resolvedHome)
+                runCatching { homeFile.mkdirs() }
+                env["HOME"] = resolvedHome
+
+                val configHome = File(homeFile, ".config")
+                runCatching { configHome.mkdirs() }
+                env["XDG_CONFIG_HOME"] = configHome.absolutePath
 
                 if (!config.tempDir.isNullOrBlank()) {
+                    val tempDirFile = File(config.tempDir)
+                    runCatching { tempDirFile.mkdirs() }
                     env["TMPDIR"] = config.tempDir
                     env["TMP"] = config.tempDir
+                    val xdgCache = File(tempDirFile, "xdg-cache")
+                    runCatching { xdgCache.mkdirs() }
+                    env["XDG_CACHE_HOME"] = xdgCache.absolutePath
                 }
 
                 when (config.runtimeKind) {
@@ -1204,6 +1216,7 @@ class RunnerForegroundService : Service() {
                         env["npm_config_update_notifier"] = "false"
                         env["npm_config_fund"] = "false"
                         env["npm_config_audit"] = "false"
+                        env["npm_config_userconfig"] = File(homeFile, ".npmrc").absolutePath
                         if (!config.tempDir.isNullOrBlank()) {
                             val npmCacheDir = File(config.tempDir, "npm-cache")
                             runCatching { npmCacheDir.mkdirs() }

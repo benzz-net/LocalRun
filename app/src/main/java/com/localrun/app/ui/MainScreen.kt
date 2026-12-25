@@ -3032,7 +3032,9 @@ private fun SupportedPatternsReferenceCard() {
         "ENOENT" to "File atau folder yang diakses script tidak ditemukan.",
         "BAILEYS_SESSION" to "Sesi 401 loggedOut, 440 replaced, 515 restart, badSession, dan gangguan koneksi.",
         "TELEGRAM_BOT" to "401 Unauthorized (token bot salah), 409 Conflict (polling ganda), dan API error.",
-        "PY_MODULE_NOT_FOUND" to "Library Python seperti python-telegram-bot belum tersedia."
+        "PY_MODULE_NOT_FOUND" to "Library Python seperti python-telegram-bot belum tersedia.",
+        "NPM_GIT_MISSING" to "npm mencoba spawn git (mis. libsignal Baileys); LocalRun auto-patch ke tarball HTTPS.",
+        "EACCES" to "Izin akses ditolak pada folder cache/file atau saat memanggil binary yang tidak tersedia."
     )
 
     Surface(

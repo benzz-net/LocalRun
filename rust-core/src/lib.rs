@@ -1561,6 +1561,54 @@ pub fn parse_runtime_error(raw_log: &str) -> ParsedError {
         };
     }
 
+    if lower.contains("spawn git")
+        || lower.contains("gitunknownerror")
+        || lower.contains("ls-remote ssh://git@")
+        || lower.contains("ls-remote git+")
+        || lower.contains("libsignal-node.git")
+        || lower.contains("syscall spawn git")
+    {
+        return ParsedError {
+            matched: true,
+            code: Some("NPM_GIT_MISSING".to_string()),
+            severity: Some("error".to_string()),
+            title: Some("Dependensi memerlukan git (tidak tersedia di Android)".to_string()),
+            summary: Some(format!(
+                "npm mencoba memanggil perintah 'git' (misalnya untuk mengambil libsignal-node), tetapi binary git tidak tersedia di lingkungan Android{}.",
+                loc
+            )),
+            suggestion: Some(
+                "LocalRun otomatis mem-patch @whiskeysockets/baileys (libsignal) dan URL GitHub git+ssh/github: di package.json ke tarball HTTPS. Jalankan ulang 'npm install'. Jika error berasal dari paket lain, ganti URL git+ssh:// atau github: di package.json ke https://codeload.github.com/<owner>/<repo>/tar.gz/HEAD lalu hapus package-lock.json lama."
+                    .to_string(),
+            ),
+            file,
+            line,
+            column,
+            raw_snippet: snippet,
+        };
+    }
+
+    if lower.contains("eacces") || lower.contains("permission denied") {
+        return ParsedError {
+            matched: true,
+            code: Some("EACCES".to_string()),
+            severity: Some("error".to_string()),
+            title: Some("Izin akses ditolak (EACCES)".to_string()),
+            summary: Some(format!(
+                "Proses tidak memiliki izin untuk membaca, menulis, atau menjalankan file/perintah{}.",
+                loc
+            )),
+            suggestion: Some(
+                "Pastikan perintah tidak mencoba menjalankan binary sistem yang tidak ada (seperti git), lalu jalankan ulang 'npm install' agar HOME, TMPDIR, dan cache npm diarahkan ke folder internal aplikasi yang bisa ditulis."
+                    .to_string(),
+            ),
+            file,
+            line,
+            column,
+            raw_snippet: snippet,
+        };
+    }
+
     if let Some(telegram_error) = detect_telegram_error(&lower, &loc, &file, &line, &column, &snippet) {
         return telegram_error;
     }
