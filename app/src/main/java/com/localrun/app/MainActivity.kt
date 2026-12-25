@@ -244,20 +244,32 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startProject(project: LocalProject) {
-        val wakeLockDefault = RunnerForegroundService.state.value.wakeLockEnabled
+        val enableWakeLock = wakeLockPreference
         markProjectLastRun(project.id)
 
         when (project.kind) {
             ProjectKind.STATIC_WEB -> {
-                RunnerForegroundService.startWebServer(
-                    context = this,
-                    rootDir = project.rootDir,
-                    port = project.port,
-                    enableWakeLock = wakeLockDefault
-                )
+                val canonicalRoot = runCatching { File(project.rootDir).canonicalPath }
+                    .getOrDefault(project.rootDir)
+                val wasRunning = RunnerForegroundService.state.value.webServerRunning
+                if (wasRunning) {
+                    RunnerForegroundService.restartWebServer(
+                        context = this,
+                        rootDir = canonicalRoot,
+                        port = project.port,
+                        enableWakeLock = enableWakeLock
+                    )
+                } else {
+                    RunnerForegroundService.startWebServer(
+                        context = this,
+                        rootDir = canonicalRoot,
+                        port = project.port,
+                        enableWakeLock = enableWakeLock
+                    )
+                }
                 RunnerForegroundService.emitLog(
                     RunnerForegroundService.LogSource.SYSTEM,
-                    "Memulai web server untuk \"${project.name}\" pada port ${project.port}..."
+                    "Memulai web server untuk \"${project.name}\" -> root: $canonicalRoot (port ${project.port})"
                 )
             }
 
@@ -279,7 +291,7 @@ class MainActivity : ComponentActivity() {
                     scriptPath = project.entryFile,
                     workingDir = project.rootDir,
                     projectName = project.name,
-                    enableWakeLock = true
+                    enableWakeLock = enableWakeLock
                 )
             }
         }
@@ -298,10 +310,30 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun restartProject(project: LocalProject) {
-        lifecycleScope.launch {
-            stopProject(project)
-            delay(500L)
-            startProject(project)
+        when (project.kind) {
+            ProjectKind.STATIC_WEB -> {
+                val canonicalRoot = runCatching { File(project.rootDir).canonicalPath }
+                    .getOrDefault(project.rootDir)
+                markProjectLastRun(project.id)
+                RunnerForegroundService.restartWebServer(
+                    context = this,
+                    rootDir = canonicalRoot,
+                    port = project.port,
+                    enableWakeLock = wakeLockPreference
+                )
+                RunnerForegroundService.emitLog(
+                    RunnerForegroundService.LogSource.SYSTEM,
+                    "Restart web server untuk \"${project.name}\" -> root: $canonicalRoot (port ${project.port})"
+                )
+            }
+
+            ProjectKind.NODE_BOT -> {
+                lifecycleScope.launch {
+                    stopProject(project)
+                    delay(500L)
+                    startProject(project)
+                }
+            }
         }
     }
 
@@ -413,9 +445,15 @@ class MainActivity : ComponentActivity() {
                             throw IllegalStateException(extract.message)
                         }
 
-                        val resolvedRoot = extract.detectedRoot?.let { File(it) } ?: destDir
-                        val indexFile = findIndexHtml(resolvedRoot) ?: resolvedRoot
+                        val resolvedRoot = (extract.detectedRoot?.let { File(it) } ?: destDir)
+                            .canonicalFile
+                        val indexFile = findDefaultHtmlFile(resolvedRoot) ?: resolvedRoot
                         val projectName = displayName.removeSuffix(".zip").ifBlank { "Website Baru" }
+
+                        RunnerForegroundService.emitLog(
+                            RunnerForegroundService.LogSource.SYSTEM,
+                            extract.message
+                        )
 
                         LocalProject(
                             id = projectId,
@@ -583,12 +621,18 @@ class MainActivity : ComponentActivity() {
         return raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "index.js" }
     }
 
-    private fun findIndexHtml(dir: File): File? {
-        val html = File(dir, "index.html")
-        if (html.isFile) return html
-        val htm = File(dir, "index.htm")
-        if (htm.isFile) return htm
-        return null
+    private fun findDefaultHtmlFile(dir: File): File? {
+        val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+        val indexHtml = files.firstOrNull { it.name.equals("index.html", ignoreCase = true) }
+        if (indexHtml != null) return indexHtml
+        val indexHtm = files.firstOrNull { it.name.equals("index.htm", ignoreCase = true) }
+        if (indexHtm != null) return indexHtm
+        return files
+            .filter {
+                it.extension.equals("html", ignoreCase = true) ||
+                    it.extension.equals("htm", ignoreCase = true)
+            }
+            .minByOrNull { it.name.lowercase() }
     }
 
     private fun detectBotRootDir(extractedDir: File): File {

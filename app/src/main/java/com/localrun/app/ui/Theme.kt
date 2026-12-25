@@ -100,85 +100,74 @@ val LocalRunTypography = Typography(
         fontWeight = FontWeight.SemiBold,
         fontSize = 28.sp,
         lineHeight = 34.sp,
-        letterSpacing = (-0.5).sp,
-        color = LocalRunPalette.TextPrimary
+        letterSpacing = (-0.5).sp
     ),
     headlineSmall = TextStyle(
         fontFamily = LocalRunFonts.Heading,
         fontWeight = FontWeight.SemiBold,
         fontSize = 22.sp,
         lineHeight = 28.sp,
-        letterSpacing = (-0.3).sp,
-        color = LocalRunPalette.TextPrimary
+        letterSpacing = (-0.3).sp
     ),
     titleLarge = TextStyle(
         fontFamily = LocalRunFonts.Heading,
         fontWeight = FontWeight.SemiBold,
         fontSize = 18.sp,
         lineHeight = 24.sp,
-        letterSpacing = (-0.2).sp,
-        color = LocalRunPalette.TextPrimary
+        letterSpacing = (-0.2).sp
     ),
     titleMedium = TextStyle(
         fontFamily = LocalRunFonts.Ui,
         fontWeight = FontWeight.Medium,
         fontSize = 15.sp,
         lineHeight = 22.sp,
-        letterSpacing = 0.sp,
-        color = LocalRunPalette.TextPrimary
+        letterSpacing = 0.sp
     ),
     titleSmall = TextStyle(
         fontFamily = LocalRunFonts.Ui,
         fontWeight = FontWeight.Medium,
         fontSize = 13.sp,
         lineHeight = 18.sp,
-        letterSpacing = 0.1.sp,
-        color = LocalRunPalette.TextPrimary
+        letterSpacing = 0.1.sp
     ),
     bodyLarge = TextStyle(
         fontFamily = LocalRunFonts.Ui,
         fontWeight = FontWeight.Normal,
         fontSize = 15.sp,
-        lineHeight = 22.sp,
-        color = LocalRunPalette.TextPrimary
+        lineHeight = 22.sp
     ),
     bodyMedium = TextStyle(
         fontFamily = LocalRunFonts.Ui,
         fontWeight = FontWeight.Normal,
         fontSize = 13.sp,
-        lineHeight = 20.sp,
-        color = LocalRunPalette.TextSecondary
+        lineHeight = 20.sp
     ),
     bodySmall = TextStyle(
         fontFamily = LocalRunFonts.Ui,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
-        lineHeight = 16.sp,
-        color = LocalRunPalette.TextTertiary
+        lineHeight = 16.sp
     ),
     labelLarge = TextStyle(
         fontFamily = LocalRunFonts.Ui,
         fontWeight = FontWeight.Medium,
         fontSize = 13.sp,
         lineHeight = 18.sp,
-        letterSpacing = 0.1.sp,
-        color = LocalRunPalette.TextPrimary
+        letterSpacing = 0.1.sp
     ),
     labelMedium = TextStyle(
         fontFamily = LocalRunFonts.Mono,
         fontWeight = FontWeight.Medium,
         fontSize = 11.sp,
         lineHeight = 16.sp,
-        letterSpacing = 0.4.sp,
-        color = LocalRunPalette.TextSecondary
+        letterSpacing = 0.4.sp
     ),
     labelSmall = TextStyle(
         fontFamily = LocalRunFonts.Mono,
         fontWeight = FontWeight.Normal,
         fontSize = 10.sp,
         lineHeight = 14.sp,
-        letterSpacing = 0.4.sp,
-        color = LocalRunPalette.TextTertiary
+        letterSpacing = 0.4.sp
     )
 )
 

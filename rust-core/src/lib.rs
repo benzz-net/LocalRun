@@ -3,6 +3,7 @@ use jni::sys::{jint, jstring};
 use jni::JNIEnv;
 use regex::Regex;
 use serde::Serialize;
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
@@ -144,6 +145,35 @@ fn is_safe_relative_path(path: &Path) -> bool {
     has_normal
 }
 
+fn normalize_zip_relative_path(
+    normalized_name: &str,
+    enclosed_hint: Option<PathBuf>,
+) -> Option<PathBuf> {
+    // Tetap hormati penolakan enclosed_name() terhadap path absolut / traversal
+    enclosed_hint.as_ref()?;
+
+    if normalized_name.contains('\0') || normalized_name.starts_with('/') {
+        return None;
+    }
+
+    let mut clean = PathBuf::new();
+    for segment in normalized_name.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains(':') {
+            return None;
+        }
+        clean.push(segment);
+    }
+
+    if clean.as_os_str().is_empty() || !is_safe_relative_path(&clean) {
+        return None;
+    }
+
+    Some(clean)
+}
+
 fn should_skip_zip_entry(raw_name: &str) -> bool {
     let normalized = raw_name.replace('\\', "/");
     normalized.starts_with("__MACOSX/")
@@ -279,8 +309,14 @@ pub fn extract_zip_safe(zip_path: &str, dest_dir: &str) -> ExtractResult {
             };
         }
 
-        let relative_path = match entry.enclosed_name() {
-            Some(path) => path.to_path_buf(),
+        let normalized_name = raw_name.replace('\\', "/");
+        let trimmed_name = normalized_name.trim_start_matches("./");
+        if trimmed_name.is_empty() || trimmed_name == "." {
+            continue;
+        }
+
+        let relative_path = match normalize_zip_relative_path(&normalized_name, entry.enclosed_name()) {
+            Some(path) => path,
             None => {
                 return ExtractResult {
                     ok: false,
@@ -469,48 +505,153 @@ pub fn extract_zip_safe(zip_path: &str, dest_dir: &str) -> ExtractResult {
         extracted_files += 1;
     }
 
-    let detected_root = find_web_root(&canonical_dest)
-        .map(|p| p.to_string_lossy().into_owned());
+    let detected_root_path = find_web_root(&canonical_dest)
+        .unwrap_or_else(|| canonical_dest.clone());
+    let canonical_detected_root = fs::canonicalize(&detected_root_path)
+        .unwrap_or(detected_root_path);
+    let detected_root_str = canonical_detected_root.to_string_lossy().into_owned();
+    let preview_entries = list_dir_entries_summary(&canonical_detected_root, 10);
 
     ExtractResult {
         ok: true,
-        message: format!("Berhasil mengekstrak {} file dengan aman.", extracted_files),
+        message: format!(
+            "Berhasil mengekstrak {} file ke '{}'. File terbaca: {}",
+            extracted_files,
+            detected_root_str,
+            preview_entries.join(", ")
+        ),
         extracted_files,
         skipped_entries,
         total_bytes,
-        detected_root,
+        detected_root: Some(detected_root_str),
     }
 }
 
+fn find_default_html_file(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    let mut index_candidates: Vec<PathBuf> = Vec::new();
+    let mut other_html_candidates: Vec<PathBuf> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        if lower == "index.html" || lower == "index.htm" {
+            index_candidates.push(path);
+        } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+            other_html_candidates.push(path);
+        }
+    }
+
+    index_candidates.sort_by(|a, b| {
+        let al = a.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let bl = b.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        // Prioritaskan index.html sebelum index.htm
+        let ap = if al == "index.html" { 0 } else { 1 };
+        let bp = if bl == "index.html" { 0 } else { 1 };
+        ap.cmp(&bp).then_with(|| al.cmp(&bl))
+    });
+    if let Some(found) = index_candidates.into_iter().next() {
+        return Some(found);
+    }
+
+    other_html_candidates.sort();
+    other_html_candidates.into_iter().next()
+}
+
 fn has_index_file(dir: &Path) -> bool {
-    dir.join("index.html").is_file() || dir.join("index.htm").is_file()
+    find_default_html_file(dir)
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+        .map(|name| name == "index.html" || name == "index.htm")
+        .unwrap_or(false)
 }
 
 pub fn find_web_root(base_dir: &Path) -> Option<PathBuf> {
     if !base_dir.is_dir() {
         return None;
     }
-    if has_index_file(base_dir) {
-        return Some(base_dir.to_path_buf());
-    }
 
-    let first_level_dirs = collect_child_dirs(base_dir);
-    for dir in &first_level_dirs {
-        if has_index_file(dir) {
-            return Some(dir.clone());
+    // BFS maksimal kedalaman 3 agar cepat dan tetap menemukan website di dalam subfolder ZIP
+    let max_depth: usize = 3;
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((base_dir.to_path_buf(), 0));
+
+    let mut first_html_dir: Option<PathBuf> = None;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if has_index_file(&dir) {
+            return Some(dir);
         }
-    }
-
-    for dir in &first_level_dirs {
-        let second_level_dirs = collect_child_dirs(dir);
-        for sub in second_level_dirs {
-            if has_index_file(&sub) {
-                return Some(sub);
+        if first_html_dir.is_none() && find_default_html_file(&dir).is_some() {
+            first_html_dir = Some(dir.clone());
+        }
+        if depth < max_depth {
+            for child in collect_child_dirs(&dir) {
+                queue.push_back((child, depth + 1));
             }
         }
     }
 
-    None
+    first_html_dir
+}
+
+fn list_dir_entries_summary(dir: &Path, max_items: usize) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+    queue.push_back((dir.to_path_buf(), 0));
+
+    while let Some((current, depth)) = queue.pop_front() {
+        let entries = match fs::read_dir(&current) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let mut sorted: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        sorted.sort();
+
+        for path in sorted {
+            let name = match path.file_name() {
+                Some(n) => n.to_string_lossy().into_owned(),
+                None => continue,
+            };
+            if name == "__MACOSX" {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(dir)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| name.clone());
+
+            if path.is_dir() {
+                items.push(format!("{}/", rel));
+                if depth < 2 && !name.starts_with('.') {
+                    queue.push_back((path, depth + 1));
+                }
+            } else {
+                items.push(rel);
+            }
+
+            if items.len() >= max_items {
+                return items;
+            }
+        }
+    }
+
+    if items.is_empty() {
+        items.push("(folder kosong)".to_string());
+    }
+    items
+}
+
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn collect_child_dirs(dir: &Path) -> Vec<PathBuf> {
@@ -627,23 +768,23 @@ fn resolve_request_path(canonical_root: &Path, raw_target: &str) -> Result<Optio
         clean.push(segment);
     }
 
-    let candidate = if clean.as_os_str().is_empty() {
+    let is_root_request = clean.as_os_str().is_empty();
+    let candidate = if is_root_request {
         canonical_root.to_path_buf()
     } else {
         canonical_root.join(&clean)
     };
 
     let target_path = if candidate.is_dir() {
-        let index_html = candidate.join("index.html");
-        if index_html.is_file() {
-            index_html
-        } else {
-            let index_htm = candidate.join("index.htm");
-            if index_htm.is_file() {
-                index_htm
-            } else {
-                return Ok(None);
-            }
+        match find_default_html_file(&candidate) {
+            Some(file) => file,
+            None if is_root_request => match find_web_root(canonical_root)
+                .and_then(|dir| find_default_html_file(&dir))
+            {
+                Some(file) => file,
+                None => return Ok(None),
+            },
+            None => return Ok(None),
         }
     } else {
         candidate
@@ -712,11 +853,30 @@ fn send_error_response(
     detail: &str,
     head_only: bool,
 ) {
+    send_error_response_with_debug(stream, status_code, reason, detail, None, head_only);
+}
+
+fn send_error_response_with_debug(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    detail: &str,
+    debug_info: Option<&str>,
+    head_only: bool,
+) {
+    let debug_block = match debug_info {
+        Some(info) if !info.is_empty() => format!(
+            "<pre>{}</pre>",
+            html_escape(info)
+        ),
+        _ => String::new(),
+    };
     let body = format!(
-        "<!DOCTYPE html><html lang=\"id\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{code} {reason}</title><style>body{{margin:0;background:#111210;color:#ECECE8;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px;box-sizing:border-box}}main{{max-width:460px;width:100%;background:#1B1C19;border:1px solid #2A2C27;border-radius:12px;padding:24px}}h1{{margin:0 0 8px;font-size:20px;font-weight:600}}p{{margin:0;color:#B8B8B2;font-size:14px;line-height:1.5}}</style></head><body><main><h1>{code} — {reason}</h1><p>{detail}</p></main></body></html>",
+        "<!DOCTYPE html><html lang=\"id\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{code} {reason}</title><style>body{{margin:0;background:#111210;color:#ECECE8;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px;box-sizing:border-box}}main{{max-width:540px;width:100%;background:#1B1C19;border:1px solid #2A2C27;border-radius:12px;padding:20px}}h1{{margin:0 0 8px;font-size:18px;font-weight:600}}p{{margin:0;color:#B8B8B2;font-size:13px;line-height:1.5}}pre{{margin:14px 0 0;padding:12px;background:#0D0E0C;border:1px solid #2A2C27;border-radius:8px;color:#DADAD3;font-family:ui-monospace,monospace;font-size:11px;line-height:1.5;white-space:pre-wrap;word-break:break-word}}</style></head><body><main><h1>{code} — {reason}</h1><p>{detail}</p>{debug_block}</main></body></html>",
         code = status_code,
-        reason = reason,
-        detail = detail
+        reason = html_escape(reason),
+        detail = html_escape(detail),
+        debug_block = debug_block
     );
     let body_bytes = body.as_bytes();
     let header = format!(
@@ -822,11 +982,20 @@ fn handle_http_connection(mut stream: TcpStream, canonical_root: Arc<PathBuf>) {
     let file_path = match resolve_request_path(&canonical_root, raw_target) {
         Ok(Some(path)) => path,
         Ok(None) => {
-            send_error_response(
+            let entries = list_dir_entries_summary(&canonical_root, 25);
+            let debug_info = format!(
+                "Request: {}\nRoot dir: {}\nFile terbaca ({}):\n- {}",
+                raw_target,
+                canonical_root.to_string_lossy(),
+                entries.len(),
+                entries.join("\n- ")
+            );
+            send_error_response_with_debug(
                 &mut stream,
                 404,
                 "Not Found",
-                "File yang diminta tidak ditemukan. Pastikan index.html tersedia di folder proyek.",
+                "File yang diminta tidak ditemukan. Pastikan index.html atau file .html tersedia di folder proyek.",
+                Some(&debug_info),
                 head_only,
             );
             return;
@@ -1041,19 +1210,31 @@ pub fn start_static_server(root_dir: &str, requested_port: u16) -> ServerRespons
         thread: Some(join_handle),
     });
 
-    let index_notice = if has_index_file(&resolved_root) {
-        String::new()
-    } else {
-        " (catatan: index.html belum ditemukan di folder root)".to_string()
+    let default_html_notice = match find_default_html_file(&resolved_root) {
+        Some(file) => {
+            let name = file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "index.html".to_string());
+            format!(" | Default: {}", name)
+        }
+        None => " | Peringatan: belum ada file .html di folder ini".to_string(),
     };
+    let entries_preview = list_dir_entries_summary(&resolved_root, 10);
 
     ServerResponse {
         ok: true,
         running: true,
         port: actual_port,
         url: Some(url.clone()),
-        root_dir: Some(root_str),
-        message: format!("Server lokal aktif di {}{}", url, index_notice),
+        root_dir: Some(root_str.clone()),
+        message: format!(
+            "Server lokal aktif di {}{} | Root: {} | File: {}",
+            url,
+            default_html_notice,
+            root_str,
+            entries_preview.join(", ")
+        ),
     }
 }
 

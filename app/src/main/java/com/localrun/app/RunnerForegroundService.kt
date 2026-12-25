@@ -30,11 +30,14 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -95,6 +98,8 @@ class RunnerForegroundService : Service() {
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val webServerMutex = Mutex()
+    private val pendingWebStartCount = AtomicInteger(0)
     private var wakeLock: PowerManager.WakeLock? = null
     private var nodeRunner: NodeProcessRunner? = null
     private var isStoppingAll = AtomicBoolean(false)
@@ -122,7 +127,7 @@ class RunnerForegroundService : Service() {
         val action = intent?.action ?: return START_NOT_STICKY
 
         when (action) {
-            ACTION_START_WEB -> {
+            ACTION_START_WEB, ACTION_RESTART_WEB -> {
                 val rootDir = intent.getStringExtra(EXTRA_WEB_ROOT_DIR)
                 val port = intent.getIntExtra(EXTRA_WEB_PORT, 0)
                 val enableWakeLock = intent.getBooleanExtra(EXTRA_ENABLE_WAKELOCK, false)
@@ -134,35 +139,57 @@ class RunnerForegroundService : Service() {
                 }
 
                 isStoppingAll.set(false)
+                pendingWebStartCount.incrementAndGet()
                 promoteToForeground(buildNotification("Menyiapkan web server lokal..."))
                 updateWakeLock(enableWakeLock)
 
                 serviceScope.launch {
-                    val result = RustBridge.startWebServerResult(rootDir, port)
-                    if (result.ok && result.running) {
-                        _state.update { current ->
-                            val newMode = resolveMode(webRunning = true, botRunning = current.botRunning)
-                            current.copy(
-                                mode = newMode,
-                                webServerRunning = true,
-                                webServerUrl = result.url,
-                                webServerPort = result.port,
-                                webRootDir = result.rootDir ?: rootDir,
-                                statusMessage = result.message
+                    try {
+                        webServerMutex.withLock {
+                            // Pastikan server lama benar-benar berhenti sebelum bind proyek baru
+                            if (_state.value.webServerRunning || action == ACTION_RESTART_WEB) {
+                                val stopped = RustBridge.stopWebServerResult()
+                                if (stopped.message.isNotBlank()) {
+                                    emitLog(LogSource.SYSTEM, stopped.message)
+                                }
+                            }
+
+                            emitLog(
+                                LogSource.SYSTEM,
+                                "Membuka web server untuk root: $rootDir (port $port)"
                             )
+
+                            val result = RustBridge.startWebServerResult(rootDir, port)
+                            if (result.ok && result.running) {
+                                val effectiveRoot = result.rootDir ?: rootDir
+                                _state.update { current ->
+                                    val newMode = resolveMode(webRunning = true, botRunning = current.botRunning)
+                                    current.copy(
+                                        mode = newMode,
+                                        webServerRunning = true,
+                                        webServerUrl = result.url,
+                                        webServerPort = result.port,
+                                        webRootDir = effectiveRoot,
+                                        statusMessage = result.message
+                                    )
+                                }
+                                emitLog(LogSource.SYSTEM, result.message)
+                                refreshNotification()
+                            } else {
+                                _state.update { current ->
+                                    current.copy(
+                                        webServerRunning = false,
+                                        webServerUrl = null,
+                                        webServerPort = 0,
+                                        webRootDir = null,
+                                        statusMessage = result.message
+                                    )
+                                }
+                                emitLog(LogSource.STDERR, result.message)
+                            }
                         }
-                        emitLog(LogSource.SYSTEM, result.message)
-                        refreshNotification()
-                    } else {
-                        _state.update { current ->
-                            current.copy(
-                                webServerRunning = false,
-                                webServerUrl = null,
-                                webServerPort = 0,
-                                statusMessage = result.message
-                            )
-                        }
-                        emitLog(LogSource.STDERR, result.message)
+                    } finally {
+                        pendingWebStartCount.decrementAndGet()
                         stopIfIdle()
                     }
                 }
@@ -170,19 +197,21 @@ class RunnerForegroundService : Service() {
 
             ACTION_STOP_WEB -> {
                 serviceScope.launch {
-                    val result = RustBridge.stopWebServerResult()
-                    _state.update { current ->
-                        val newMode = resolveMode(webRunning = false, botRunning = current.botRunning)
-                        current.copy(
-                            mode = newMode,
-                            webServerRunning = false,
-                            webServerUrl = null,
-                            webServerPort = 0,
-                            webRootDir = null,
-                            statusMessage = result.message
-                        )
+                    webServerMutex.withLock {
+                        val result = RustBridge.stopWebServerResult()
+                        _state.update { current ->
+                            val newMode = resolveMode(webRunning = false, botRunning = current.botRunning)
+                            current.copy(
+                                mode = newMode,
+                                webServerRunning = false,
+                                webServerUrl = null,
+                                webServerPort = 0,
+                                webRootDir = null,
+                                statusMessage = result.message
+                            )
+                        }
+                        emitLog(LogSource.SYSTEM, result.message)
                     }
-                    emitLog(LogSource.SYSTEM, result.message)
                     stopIfIdle()
                 }
             }
@@ -387,7 +416,7 @@ class RunnerForegroundService : Service() {
 
     private fun stopIfIdle() {
         val current = _state.value
-        if (!current.webServerRunning && !current.botRunning) {
+        if (!current.webServerRunning && !current.botRunning && pendingWebStartCount.get() == 0) {
             releaseWakeLock()
             _state.update {
                 it.copy(
@@ -823,6 +852,7 @@ class RunnerForegroundService : Service() {
         private const val MAX_LOG_HISTORY = 500
 
         const val ACTION_START_WEB = "com.localrun.app.action.START_WEB"
+        const val ACTION_RESTART_WEB = "com.localrun.app.action.RESTART_WEB"
         const val ACTION_STOP_WEB = "com.localrun.app.action.STOP_WEB"
         const val ACTION_START_BOT = "com.localrun.app.action.START_BOT"
         const val ACTION_STOP_BOT = "com.localrun.app.action.STOP_BOT"
@@ -893,6 +923,21 @@ class RunnerForegroundService : Service() {
         ) {
             val intent = Intent(context, RunnerForegroundService::class.java).apply {
                 action = ACTION_START_WEB
+                putExtra(EXTRA_WEB_ROOT_DIR, rootDir)
+                putExtra(EXTRA_WEB_PORT, port)
+                putExtra(EXTRA_ENABLE_WAKELOCK, enableWakeLock)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun restartWebServer(
+            context: Context,
+            rootDir: String,
+            port: Int = 0,
+            enableWakeLock: Boolean = false
+        ) {
+            val intent = Intent(context, RunnerForegroundService::class.java).apply {
+                action = ACTION_RESTART_WEB
                 putExtra(EXTRA_WEB_ROOT_DIR, rootDir)
                 putExtra(EXTRA_WEB_PORT, port)
                 putExtra(EXTRA_ENABLE_WAKELOCK, enableWakeLock)

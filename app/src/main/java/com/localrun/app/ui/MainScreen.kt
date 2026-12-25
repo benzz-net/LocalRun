@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -255,7 +256,11 @@ private fun EditorialTopBar(
         color = LocalRunPalette.Background,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -573,9 +578,11 @@ private fun ProjectsTab(
                 val isSelected = selectedProject?.id == project.id
                 val isProjectRunning = when (project.kind) {
                     ProjectKind.STATIC_WEB ->
-                        runnerState.webServerRunning && runnerState.webRootDir == project.rootDir
+                        runnerState.webServerRunning &&
+                            pathsEqual(runnerState.webRootDir, project.rootDir)
                     ProjectKind.NODE_BOT ->
-                        runnerState.botRunning && runnerState.botScriptPath == project.entryFile
+                        runnerState.botRunning &&
+                            pathsEqual(runnerState.botScriptPath, project.entryFile)
                 }
 
                 ProjectCard(
@@ -852,8 +859,14 @@ private fun RunnerTab(
 
     val isSelectedWeb = selectedProject?.kind == ProjectKind.STATIC_WEB
     val isActiveRunning = when (selectedProject?.kind) {
-        ProjectKind.STATIC_WEB -> runnerState.webServerRunning
-        ProjectKind.NODE_BOT -> runnerState.botRunning
+        ProjectKind.STATIC_WEB ->
+            runnerState.webServerRunning &&
+                runnerState.webRootDir != null &&
+                pathsEqual(runnerState.webRootDir, selectedProject.rootDir)
+        ProjectKind.NODE_BOT ->
+            runnerState.botRunning &&
+                runnerState.botScriptPath != null &&
+                pathsEqual(runnerState.botScriptPath, selectedProject.entryFile)
         null -> runnerState.webServerRunning || runnerState.botRunning
     }
 
@@ -1171,19 +1184,35 @@ private fun RunnerTab(
                             modifier = Modifier.weight(1f)
                         )
 
+                        val canRunNpm = npmCommand.isNotBlank()
                         Button(
                             onClick = { onRunNpmInstall(npmCommand.trim()) },
-                            enabled = npmCommand.isNotBlank(),
+                            enabled = canRunNpm,
                             shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (canRunNpm) extended.borderStrong else extended.border
+                            ),
                             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = LocalRunPalette.TextPrimary,
-                                contentColor = LocalRunPalette.TextOnAccent,
-                                disabledContainerColor = LocalRunPalette.SurfaceElevated,
+                                containerColor = LocalRunPalette.SurfaceElevated,
+                                contentColor = LocalRunPalette.TextPrimary,
+                                disabledContainerColor = LocalRunPalette.SurfaceMuted,
                                 disabledContentColor = extended.textTertiary
                             )
                         ) {
-                            Text("Run", style = MaterialTheme.typography.labelLarge)
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                tint = if (canRunNpm) LocalRunPalette.TextPrimary else extended.textTertiary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Run",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (canRunNpm) LocalRunPalette.TextPrimary else extended.textTertiary
+                            )
                         }
                     }
 
@@ -1259,9 +1288,10 @@ private fun RunnerTab(
                         }
 
                         val previewUrl = runnerState.webServerUrl
-                        if (previewEnabled && runnerState.webServerRunning && !previewUrl.isNullOrBlank()) {
+                        if (previewEnabled && isActiveRunning && !previewUrl.isNullOrBlank()) {
                             StaticWebViewPreview(
                                 url = previewUrl,
+                                projectKey = "${selectedProject.id}|${runnerState.webRootDir.orEmpty()}",
                                 viewport = viewport,
                                 reloadKey = previewReloadKey,
                                 modifier = Modifier
@@ -1462,6 +1492,7 @@ private fun ViewportToggleChip(
 @Composable
 private fun StaticWebViewPreview(
     url: String,
+    projectKey: String,
     viewport: PreviewViewport,
     reloadKey: Int,
     modifier: Modifier = Modifier
@@ -1499,16 +1530,18 @@ private fun StaticWebViewPreview(
                     builtInZoomControls = true
                     displayZoomControls = false
                 }
-                tag = "$url|$viewport|$reloadKey"
+                tag = "$url|$projectKey|$viewport|$reloadKey"
+                clearCache(true)
                 applyViewport(this, viewport, desktopUserAgent)
                 loadUrl(url)
                 webViewRef = this
             }
         },
         update = { webView ->
-            val signature = "$url|$viewport|$reloadKey"
+            val signature = "$url|$projectKey|$viewport|$reloadKey"
             if (webView.tag != signature) {
                 webView.tag = signature
+                webView.clearCache(true)
                 applyViewport(webView, viewport, desktopUserAgent)
                 webView.loadUrl(url)
             }
@@ -1998,4 +2031,14 @@ private fun formatLogLine(entry: RunnerForegroundService.LogEntry): String {
 private fun formatRelativeTimestamp(timestampMillis: Long): String {
     val formatter = SimpleDateFormat("dd MMM HH:mm", Locale("id", "ID"))
     return formatter.format(Date(timestampMillis))
+}
+
+private fun pathsEqual(runningPath: String?, projectPath: String?): Boolean {
+    if (runningPath.isNullOrBlank() || projectPath.isNullOrBlank()) {
+        return false
+    }
+    val canonicalRunning = runCatching { File(runningPath).canonicalPath }.getOrDefault(runningPath)
+    val canonicalProject = runCatching { File(projectPath).canonicalPath }.getOrDefault(projectPath)
+    return canonicalRunning == canonicalProject ||
+        canonicalRunning.startsWith(canonicalProject + File.separator)
 }
