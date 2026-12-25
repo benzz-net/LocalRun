@@ -1,0 +1,23 @@
+[package]
+name = "localrun_core"
+version = "0.1.0"
+edition = "2021"
+description = "Core engine Rust untuk aplikasi Android LocalRun (ekstraksi ZIP aman, static HTTP server, dan Smart Error Parser)."
+
+[lib]
+name = "localrun_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+jni = "0.21.1"
+regex = "1.11.1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+zip = { version = "2.2.0", default-features = false, features = ["deflate"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

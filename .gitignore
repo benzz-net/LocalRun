@@ -1,0 +1,19 @@
+# Android & Gradle build outputs
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.DS_Store
+
+# Rust build outputs
+rust-core/target/
+
+# Signing keys (jangan commit keystore ke repository)
+*.jks
+*.keystore
+
+# Output Rust .so yang dihasilkan otomatis oleh GitHub Actions
+# (libnode.so ARM64 tetap boleh di-commit jika ingin ikut dibundle di APK)
+app/src/main/jniLibs/arm64-v8a/liblocalrun_core.so
