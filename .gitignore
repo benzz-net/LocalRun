@@ -14,6 +14,7 @@ rust-core/target/
 *.jks
 *.keystore
 
-# Output Rust .so yang dihasilkan otomatis oleh GitHub Actions
-# (libnode.so ARM64 tetap boleh di-commit jika ingin ikut dibundle di APK)
+# Output Rust .so dan runtime Node.js/npm yang diunduh/di-bundle otomatis oleh GitHub Actions
 app/src/main/jniLibs/arm64-v8a/liblocalrun_core.so
+app/src/main/jniLibs/arm64-v8a/libc++_shared.so
+app/src/main/assets/runtime/npm.zip

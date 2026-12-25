@@ -77,13 +77,19 @@ android {
 
     packaging {
         jniLibs {
-            // Wajib agar liblocalrun_core.so & libnode.so diekstrak ke nativeLibraryDir
-            // sehingga ProcessBuilder dapat mengeksekusi binary Node.js di Android 10+
+            // Wajib agar liblocalrun_core.so, libnode.so & libc++_shared.so diekstrak ke
+            // nativeLibraryDir sehingga ProcessBuilder dapat mengeksekusi Node.js di Android 10+
             useLegacyPackaging = true
+            // Hindari kegagalan strip AGP/NDK r27 terhadap binary prebuilt dari NDK r29
+            keepDebugSymbols += listOf("**/libnode.so", "**/libc++_shared.so")
         }
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+    }
+
+    androidResources {
+        noCompress += listOf("zip")
     }
 }
 

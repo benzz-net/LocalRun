@@ -121,6 +121,8 @@ class RunnerForegroundService : Service() {
         val args: List<String> = emptyList(),
         val envVars: Map<String, String> = emptyMap(),
         val nativeLibraryDir: String? = null,
+        val homeDir: String? = null,
+        val runtimeBinDir: String? = null,
         val tempDir: String? = null,
         val isOneShot: Boolean = false
     )
@@ -346,6 +348,8 @@ class RunnerForegroundService : Service() {
                     args = args,
                     envVars = envVars,
                     nativeLibraryDir = applicationInfo.nativeLibraryDir,
+                    homeDir = filesDir.absolutePath,
+                    runtimeBinDir = File(filesDir, "runtime/bin").absolutePath,
                     tempDir = cacheDir.absolutePath,
                     isOneShot = isOneShot
                 )
@@ -1151,7 +1155,8 @@ class RunnerForegroundService : Service() {
                     )
                 }
                 if (!binaryFile.canExecute()) {
-                    val chmodOk = binaryFile.setExecutable(true, true)
+                    val chmodOk = runCatching { binaryFile.setExecutable(true, true) }
+                        .getOrDefault(false)
                     if (!chmodOk && !binaryFile.canExecute()) {
                         return Result.failure(
                             IllegalStateException("Binary ${config.runtimeKind.label} tidak memiliki izin eksekusi: ${config.binaryPath}")
@@ -1183,10 +1188,28 @@ class RunnerForegroundService : Service() {
                     .redirectErrorStream(false)
 
                 val env = builder.environment()
-                env["HOME"] = workDir.absolutePath
+                // Arahkan HOME ke filesDir aplikasi agar npm/bot memiliki folder home writable
+                env["HOME"] = config.homeDir?.takeIf { it.isNotBlank() } ?: workDir.absolutePath
+
+                if (!config.tempDir.isNullOrBlank()) {
+                    env["TMPDIR"] = config.tempDir
+                    env["TMP"] = config.tempDir
+                }
+
                 when (config.runtimeKind) {
                     RuntimeKind.NODE -> {
                         env["NODE_ENV"] = config.envVars["NODE_ENV"] ?: "production"
+                        env["NODE"] = binaryFile.absolutePath
+                        env["npm_config_script_shell"] = "/system/bin/sh"
+                        env["npm_config_update_notifier"] = "false"
+                        env["npm_config_fund"] = "false"
+                        env["npm_config_audit"] = "false"
+                        if (!config.tempDir.isNullOrBlank()) {
+                            val npmCacheDir = File(config.tempDir, "npm-cache")
+                            runCatching { npmCacheDir.mkdirs() }
+                            env["npm_config_cache"] = npmCacheDir.absolutePath
+                            env["npm_config_tmp"] = config.tempDir
+                        }
                     }
 
                     RuntimeKind.PYTHON -> {
@@ -1197,27 +1220,35 @@ class RunnerForegroundService : Service() {
                     RuntimeKind.STATIC -> Unit
                 }
 
-                if (!config.tempDir.isNullOrBlank()) {
-                    env["TMPDIR"] = config.tempDir
-                    env["TMP"] = config.tempDir
+                val pathEntries = LinkedHashSet<String>()
+                if (!config.runtimeBinDir.isNullOrBlank()) {
+                    pathEntries.add(config.runtimeBinDir)
                 }
-
-                val existingPath = env["PATH"].orEmpty()
+                if (!config.nativeLibraryDir.isNullOrBlank()) {
+                    pathEntries.add(config.nativeLibraryDir)
+                }
                 val binParent = binaryFile.parent
                 if (!binParent.isNullOrBlank()) {
-                    env["PATH"] = if (existingPath.isBlank()) binParent else "$binParent:$existingPath"
+                    pathEntries.add(binParent)
+                }
+                val existingPath = env["PATH"].orEmpty()
+                if (existingPath.isNotBlank()) {
+                    pathEntries.addAll(existingPath.split(':').filter { it.isNotBlank() })
+                }
+                if (pathEntries.isNotEmpty()) {
+                    env["PATH"] = pathEntries.joinToString(":")
                 }
 
-                val ldPaths = mutableListOf<String>()
+                val ldPaths = LinkedHashSet<String>()
                 if (!config.nativeLibraryDir.isNullOrBlank()) {
                     ldPaths.add(config.nativeLibraryDir)
                 }
-                if (!binParent.isNullOrBlank() && binParent != config.nativeLibraryDir) {
+                if (!binParent.isNullOrBlank()) {
                     ldPaths.add(binParent)
                 }
                 val existingLd = env["LD_LIBRARY_PATH"].orEmpty()
                 if (existingLd.isNotBlank()) {
-                    ldPaths.add(existingLd)
+                    ldPaths.addAll(existingLd.split(':').filter { it.isNotBlank() })
                 }
                 if (ldPaths.isNotEmpty()) {
                     env["LD_LIBRARY_PATH"] = ldPaths.joinToString(":")

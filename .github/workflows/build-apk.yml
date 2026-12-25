@@ -81,6 +81,92 @@ jobs:
             build --release
           ls -lh "../${JNILIBS_OUT}/${ANDROID_ABI}/"
 
+      - name: Download & bundle Node.js 22 Android ARM64 (libnode.so + libc++_shared.so)
+        env:
+          NODE_RELEASE_URL: "https://github.com/termuxbird/Node-Android-ARM64/releases/download/v22.0.0-android-arm64/node-22-android-arm64.zip"
+          NODE_ZIP_SHA256: "3771d944d30d2e254a280b17a1bf30eb5ff6a901112fce7cae18924b9c19dbe9"
+        run: |
+          set -euo pipefail
+          mkdir -p "${JNILIBS_OUT}/${ANDROID_ABI}"
+          TMP_NODE_DIR="$RUNNER_TEMP/node-android-arm64"
+          rm -rf "$TMP_NODE_DIR"
+          mkdir -p "$TMP_NODE_DIR"
+
+          echo "Downloading Node.js 22 Android ARM64..."
+          curl -fSL --retry 3 --retry-delay 5 \
+            -o "$TMP_NODE_DIR/node-22-android-arm64.zip" \
+            "$NODE_RELEASE_URL"
+
+          echo "${NODE_ZIP_SHA256}  $TMP_NODE_DIR/node-22-android-arm64.zip" | sha256sum -c -
+
+          unzip -q "$TMP_NODE_DIR/node-22-android-arm64.zip" -d "$TMP_NODE_DIR/extracted"
+
+          NODE_BIN="$(find "$TMP_NODE_DIR/extracted" -type f \( -name 'node.bin' -o -name 'node' \) | head -n 1)"
+          LIBCXX_SO="$(find "$TMP_NODE_DIR/extracted" -type f -name 'libc++_shared.so' | head -n 1)"
+
+          if [ -z "${NODE_BIN}" ] || [ ! -f "${NODE_BIN}" ]; then
+            echo "ERROR: Binary Node.js tidak ditemukan di dalam node-22-android-arm64.zip" >&2
+            find "$TMP_NODE_DIR/extracted" -maxdepth 5 >&2
+            exit 1
+          fi
+          if [ -z "${LIBCXX_SO}" ] || [ ! -f "${LIBCXX_SO}" ]; then
+            echo "ERROR: libc++_shared.so tidak ditemukan di dalam node-22-android-arm64.zip" >&2
+            exit 1
+          fi
+
+          cp -f "$NODE_BIN" "${JNILIBS_OUT}/${ANDROID_ABI}/libnode.so"
+          cp -f "$LIBCXX_SO" "${JNILIBS_OUT}/${ANDROID_ABI}/libc++_shared.so"
+          chmod 755 "${JNILIBS_OUT}/${ANDROID_ABI}/libnode.so" "${JNILIBS_OUT}/${ANDROID_ABI}/libc++_shared.so"
+
+          NODE_SIZE=$(stat -c%s "${JNILIBS_OUT}/${ANDROID_ABI}/libnode.so")
+          LIBCXX_SIZE=$(stat -c%s "${JNILIBS_OUT}/${ANDROID_ABI}/libc++_shared.so")
+          echo "libnode.so size: ${NODE_SIZE} bytes"
+          echo "libc++_shared.so size: ${LIBCXX_SIZE} bytes"
+
+          if [ "$NODE_SIZE" -lt 10485760 ]; then
+            echo "ERROR: Ukuran libnode.so terlalu kecil (${NODE_SIZE} bytes), kemungkinan corrupt!" >&2
+            exit 1
+          fi
+          if [ "$LIBCXX_SIZE" -lt 102400 ]; then
+            echo "ERROR: Ukuran libc++_shared.so terlalu kecil (${LIBCXX_SIZE} bytes)!" >&2
+            exit 1
+          fi
+
+          file "${JNILIBS_OUT}/${ANDROID_ABI}/libnode.so"
+          readelf -h "${JNILIBS_OUT}/${ANDROID_ABI}/libnode.so" | grep -E "Class:|Machine:|Type:"
+          readelf -h "${JNILIBS_OUT}/${ANDROID_ABI}/libnode.so" | grep -q "AArch64"
+          echo "--- Dynamic library dependencies (DT_NEEDED) ---"
+          readelf -d "${JNILIBS_OUT}/${ANDROID_ABI}/libnode.so" | grep NEEDED || true
+
+      - name: Bundle npm & npx CLI into app assets (runtime/npm.zip)
+        env:
+          NPM_VERSION: "10.9.2"
+        run: |
+          set -euo pipefail
+          TMP_NPM_DIR="$RUNNER_TEMP/npm-bundle"
+          rm -rf "$TMP_NPM_DIR"
+          mkdir -p "$TMP_NPM_DIR/stage/lib/node_modules" app/src/main/assets/runtime
+
+          echo "Downloading npm@${NPM_VERSION}..."
+          curl -fSL --retry 3 --retry-delay 5 \
+            -o "$TMP_NPM_DIR/npm.tgz" \
+            "https://registry.npmjs.org/npm/-/npm-${NPM_VERSION}.tgz"
+
+          tar -xzf "$TMP_NPM_DIR/npm.tgz" -C "$TMP_NPM_DIR"
+          mv "$TMP_NPM_DIR/package" "$TMP_NPM_DIR/stage/lib/node_modules/npm"
+
+          test -f "$TMP_NPM_DIR/stage/lib/node_modules/npm/bin/npm-cli.js"
+          test -f "$TMP_NPM_DIR/stage/lib/node_modules/npm/bin/npx-cli.js"
+
+          (cd "$TMP_NPM_DIR/stage" && zip -qr "$GITHUB_WORKSPACE/app/src/main/assets/runtime/npm.zip" lib)
+
+          NPM_ZIP_SIZE=$(stat -c%s "app/src/main/assets/runtime/npm.zip")
+          echo "npm.zip size: ${NPM_ZIP_SIZE} bytes"
+          if [ "$NPM_ZIP_SIZE" -lt 512000 ]; then
+            echo "ERROR: Ukuran npm.zip terlalu kecil (${NPM_ZIP_SIZE} bytes)!" >&2
+            exit 1
+          fi
+
       - name: Set up Gradle 8.10.2
         uses: gradle/actions/setup-gradle@v4
         with:
@@ -97,6 +183,16 @@ jobs:
           else
             echo "Secret ANDROID_KEYSTORE_BASE64 tidak diset; release APK memakai debug signing fallback."
           fi
+
+      - name: Verify bundled native libraries & assets
+        run: |
+          set -euo pipefail
+          ls -lh "${JNILIBS_OUT}/${ANDROID_ABI}/"
+          ls -lh app/src/main/assets/runtime/
+          test -s "${JNILIBS_OUT}/${ANDROID_ABI}/liblocalrun_core.so"
+          test -s "${JNILIBS_OUT}/${ANDROID_ABI}/libnode.so"
+          test -s "${JNILIBS_OUT}/${ANDROID_ABI}/libc++_shared.so"
+          test -s app/src/main/assets/runtime/npm.zip
 
       - name: Build Debug & Release APKs
         env:

@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.system.Os
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -43,6 +44,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 
 /**
@@ -145,6 +147,10 @@ class MainActivity : ComponentActivity() {
         notificationPermissionGranted = hasNotificationPermission()
         applySystemBarAppearance(isDarkTheme)
         requestNotificationPermissionIfNeeded()
+
+        lifecycleScope.launch(Dispatchers.IO) {
+            ensureNodeAndNpmRuntimeReady()
+        }
 
         val rustVersion = RustBridge.engineVersionSafe()
         val rustLoaded = RustBridge.isLibraryLoaded
@@ -696,35 +702,49 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        val nodeBinary = locateNodeBinary()
-        val npmCli = locateNpmCliScript()
-        if (nodeBinary == null || npmCli == null) {
-            val msg = "Runtime npm embedded belum tersedia (butuh node & npm-cli.js di files/runtime/lib/node_modules/npm/bin/)."
-            RunnerForegroundService.emitLog(RunnerForegroundService.LogSource.STDERR, msg)
-            showToast(msg, true)
-            return
+        lifecycleScope.launch {
+            val (nodeBinary, npmCli) = withContext(Dispatchers.IO) {
+                val node = locateNodeBinary()
+                var npm = locateNpmCliScript()
+                if (npm == null) {
+                    ensureNodeAndNpmRuntimeReady()
+                    npm = locateNpmCliScript()
+                }
+                node to npm
+            }
+
+            if (nodeBinary == null || npmCli == null) {
+                val msg = if (nodeBinary == null) {
+                    "Binary Node.js ARM64 belum ditemukan (letakkan libnode.so/node di nativeLibraryDir atau files/runtime/bin/node)."
+                } else {
+                    "Runtime npm embedded belum tersedia (butuh npm-cli.js di files/runtime/lib/node_modules/npm/bin/)."
+                }
+                RunnerForegroundService.emitLog(RunnerForegroundService.LogSource.STDERR, msg)
+                showToast(msg, true)
+                return@launch
+            }
+
+            RunnerForegroundService.emitLog(
+                RunnerForegroundService.LogSource.SYSTEM,
+                "Menjalankan: npm ${args.joinToString(" ")} di \"${active.name}\" (${nodeBinary.name})"
+            )
+
+            RunnerForegroundService.startBotProcess(
+                context = this@MainActivity,
+                binaryPath = nodeBinary.absolutePath,
+                scriptPath = npmCli.absolutePath,
+                workingDir = active.rootDir,
+                projectId = active.id,
+                projectName = "npm install (${active.name})",
+                projectKind = active.kind,
+                runtimeKind = RuntimeKind.NODE,
+                port = active.port,
+                args = args,
+                enableWakeLock = true,
+                autoRestart = false,
+                isOneShot = true
+            )
         }
-
-        RunnerForegroundService.emitLog(
-            RunnerForegroundService.LogSource.SYSTEM,
-            "Menjalankan: npm ${args.joinToString(" ")} di \"${active.name}\""
-        )
-
-        RunnerForegroundService.startBotProcess(
-            context = this,
-            binaryPath = nodeBinary.absolutePath,
-            scriptPath = npmCli.absolutePath,
-            workingDir = active.rootDir,
-            projectId = active.id,
-            projectName = "npm install (${active.name})",
-            projectKind = active.kind,
-            runtimeKind = RuntimeKind.NODE,
-            port = active.port,
-            args = args,
-            enableWakeLock = true,
-            autoRestart = false,
-            isOneShot = true
-        )
     }
 
     private fun parseNpmInstallArgs(command: String): List<String>? {
@@ -747,13 +767,98 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun ensureNodeAndNpmRuntimeReady() {
+        val runtimeDir = File(filesDir, "runtime").apply { mkdirs() }
+        val runtimeBinDir = File(runtimeDir, "bin").apply { mkdirs() }
+
+        // Buat tautan opsional files/runtime/bin/node -> nativeLibraryDir/libnode.so
+        // agar child process yang memanggil `node` via PATH tetap menemukan binary APK
+        val bundledNode = File(applicationInfo.nativeLibraryDir, "libnode.so")
+        val nodeLink = File(runtimeBinDir, "node")
+        if (bundledNode.isFile) {
+            runCatching {
+                if (!nodeLink.exists()) {
+                    Os.symlink(bundledNode.absolutePath, nodeLink.absolutePath)
+                }
+            }
+        }
+
+        // Ekstrak assets/runtime/npm.zip ke files/runtime bila npm-cli.js belum ada
+        if (locateNpmCliScript() == null) {
+            extractBundledNpmAsset(runtimeDir)
+        }
+    }
+
+    private fun extractBundledNpmAsset(runtimeDir: File) {
+        val tempZip = File(cacheDir, "npm_runtime_bundle.zip")
+        try {
+            assets.open("runtime/npm.zip").use { input ->
+                FileOutputStream(tempZip).use { output ->
+                    input.copyTo(output)
+                }
+            }
+
+            val extractedOk = if (RustBridge.isLibraryLoaded) {
+                RustBridge.extractZipResult(tempZip.absolutePath, runtimeDir.absolutePath).ok
+            } else {
+                false
+            }
+
+            if (!extractedOk) {
+                extractZipFallbackSafe(tempZip, runtimeDir)
+            }
+
+            // Pastikan seluruh script CLI di runtime memiliki izin baca/eksekusi bila disalin
+            val binDir = File(runtimeDir, "lib/node_modules/npm/bin")
+            if (binDir.isDirectory) {
+                binDir.listFiles()?.forEach { file ->
+                    if (file.isFile) {
+                        runCatching { file.setExecutable(true, true) }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            // Asset npm.zip opsional jika APK di-build tanpa bundle npm
+        } finally {
+            tempZip.delete()
+        }
+    }
+
+    private fun extractZipFallbackSafe(zipFile: File, destDir: File) {
+        val canonicalDest = destDir.canonicalFile
+        val destPrefix = canonicalDest.path + File.separator
+        ZipInputStream(FileInputStream(zipFile)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                val outFile = File(canonicalDest, entry.name).canonicalFile
+                if (outFile.path.startsWith(destPrefix)) {
+                    if (entry.isDirectory) {
+                        outFile.mkdirs()
+                    } else {
+                        outFile.parentFile?.mkdirs()
+                        FileOutputStream(outFile).use { output ->
+                            zis.copyTo(output)
+                        }
+                    }
+                }
+                zis.closeEntry()
+                entry = zis.nextEntry
+            }
+        }
+    }
+
     private fun locateNodeBinary(): File? {
+        // Prioritaskan libnode.so di nativeLibraryDir (dibundle APK), lalu fallback files/runtime/bin/node
         val candidates = listOf(
             File(applicationInfo.nativeLibraryDir, "libnode.so"),
-            File(applicationInfo.nativeLibraryDir, "node"),
-            File(filesDir, "runtime/bin/node")
+            File(filesDir, "runtime/bin/node"),
+            File(applicationInfo.nativeLibraryDir, "node")
         )
-        return candidates.firstOrNull { it.isFile }
+        val found = candidates.firstOrNull { it.isFile } ?: return null
+        if (!found.canExecute()) {
+            runCatching { found.setExecutable(true, true) }
+        }
+        return found
     }
 
     private fun locatePythonBinary(): File? {
@@ -764,7 +869,11 @@ class MainActivity : ComponentActivity() {
             File(filesDir, "runtime/bin/python3"),
             File(filesDir, "runtime/bin/python")
         )
-        return candidates.firstOrNull { it.isFile }
+        val found = candidates.firstOrNull { it.isFile } ?: return null
+        if (!found.canExecute()) {
+            runCatching { found.setExecutable(true, true) }
+        }
+        return found
     }
 
     private fun locateNpmCliScript(): File? {
