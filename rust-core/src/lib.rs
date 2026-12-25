@@ -82,6 +82,7 @@ struct ErrorPatterns {
     module_not_found: Regex,
     esm_module_not_found: Regex,
     cannot_find_package: Regex,
+    python_module_not_found: Regex,
     syntax_error: Regex,
     eaddrinuse: Regex,
     enoent: Regex,
@@ -90,6 +91,7 @@ struct ErrorPatterns {
     file_line_col_paren: Regex,
     file_line_col_plain: Regex,
     file_line_only: Regex,
+    python_traceback_file: Regex,
     baileys_status_code: Regex,
 }
 
@@ -104,6 +106,10 @@ fn error_patterns() -> &'static ErrorPatterns {
         .expect("valid esm_module_not_found regex"),
         cannot_find_package: Regex::new(r#"Cannot find package ['"]([^'"]+)['"]"#)
             .expect("valid cannot_find_package regex"),
+        python_module_not_found: Regex::new(
+            r#"ModuleNotFoundError:\s*No module named ['"]([^'"]+)['"]"#,
+        )
+        .expect("valid python_module_not_found regex"),
         syntax_error: Regex::new(r"SyntaxError:\s*([^\n]+)")
             .expect("valid syntax_error regex"),
         eaddrinuse: Regex::new(r"EADDRINUSE(?::[^\n]*?:(\d+))?")
@@ -117,17 +123,19 @@ fn error_patterns() -> &'static ErrorPatterns {
         type_error: Regex::new(r"TypeError:\s*([^\n]+)")
             .expect("valid type_error regex"),
         file_line_col_paren: Regex::new(
-            r"\((?:file://)?([A-Za-z0-9_./\\-]+\.(?:js|mjs|cjs|ts|json)):(\d+):(\d+)\)",
+            r"\((?:file://)?([A-Za-z0-9_./\\-]+\.(?:js|mjs|cjs|ts|json|py)):(\d+):(\d+)\)",
         )
         .expect("valid file_line_col_paren regex"),
         file_line_col_plain: Regex::new(
-            r"(?:file://)?([A-Za-z0-9_./\\-]+\.(?:js|mjs|cjs|ts|json)):(\d+):(\d+)",
+            r"(?:file://)?([A-Za-z0-9_./\\-]+\.(?:js|mjs|cjs|ts|json|py)):(\d+):(\d+)",
         )
         .expect("valid file_line_col_plain regex"),
         file_line_only: Regex::new(
-            r"(?:file://)?([A-Za-z0-9_./\\-]+\.(?:js|mjs|cjs|ts|json)):(\d+)",
+            r"(?:file://)?([A-Za-z0-9_./\\-]+\.(?:js|mjs|cjs|ts|json|py)):(\d+)",
         )
         .expect("valid file_line_only regex"),
+        python_traceback_file: Regex::new(r#"File ['"]([^'"]+\.py)['"],\s*line\s*(\d+)"#)
+            .expect("valid python_traceback_file regex"),
         baileys_status_code: Regex::new(r#"(?i)status(?:Code)?["']?\s*[:=]\s*(\d{3})"#)
             .expect("valid baileys_status_code regex"),
     })
@@ -1314,6 +1322,12 @@ fn extract_location(text: &str, patterns: &ErrorPatterns) -> (Option<String>, Op
         return (file, line, None);
     }
 
+    if let Some(caps) = patterns.python_traceback_file.captures(text) {
+        let file = caps.get(1).map(|m| m.as_str().to_string());
+        let line = caps.get(2).and_then(|m| m.as_str().parse::<u32>().ok());
+        return (file, line, None);
+    }
+
     (None, None, None)
 }
 
@@ -1525,6 +1539,32 @@ pub fn parse_runtime_error(raw_log: &str) -> ParsedError {
         };
     }
 
+    if let Some(caps) = patterns.python_module_not_found.captures(text) {
+        let pkg = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("modul");
+        return ParsedError {
+            matched: true,
+            code: Some("PY_MODULE_NOT_FOUND".to_string()),
+            severity: Some("error".to_string()),
+            title: Some("Modul Python belum terpasang".to_string()),
+            summary: Some(format!(
+                "Library Python '{}' tidak ditemukan saat bot dijalankan{}.",
+                pkg, loc
+            )),
+            suggestion: Some(format!(
+                "Pastikan dependensi '{}' (mis. python-telegram-bot) sudah terpasang di environment Python atau dibundel di folder bot.",
+                pkg
+            )),
+            file,
+            line,
+            column,
+            raw_snippet: snippet,
+        };
+    }
+
+    if let Some(telegram_error) = detect_telegram_error(&lower, &loc, &file, &line, &column, &snippet) {
+        return telegram_error;
+    }
+
     if let Some(baileys_error) = detect_baileys_error(&lower, text, patterns, &loc, &file, &line, &column, &snippet) {
         return baileys_error;
     }
@@ -1585,6 +1625,95 @@ pub fn parse_runtime_error(raw_log: &str) -> ParsedError {
         column,
         raw_snippet: snippet,
     }
+}
+
+fn detect_telegram_error(
+    lower: &str,
+    loc: &str,
+    file: &Option<String>,
+    line: &Option<u32>,
+    column: &Option<u32>,
+    snippet: &str,
+) -> Option<ParsedError> {
+    let has_telegram_hint = lower.contains("etelegram")
+        || lower.contains("telegramerror")
+        || lower.contains("telegraf")
+        || lower.contains("invalidtoken")
+        || lower.contains("invalid token")
+        || lower.contains("terminated by other getupdates")
+        || lower.contains("getupdates request")
+        || lower.contains("bot token")
+        || lower.contains("telegram.error")
+        || lower.contains("409: conflict");
+
+    if !has_telegram_hint {
+        return None;
+    }
+
+    if lower.contains("401")
+        || lower.contains("unauthorized")
+        || lower.contains("invalidtoken")
+        || lower.contains("invalid token")
+    {
+        return Some(ParsedError {
+            matched: true,
+            code: Some("TELEGRAM_UNAUTHORIZED".to_string()),
+            severity: Some("error".to_string()),
+            title: Some("Token Bot Telegram tidak valid".to_string()),
+            summary: Some(format!(
+                "Server Telegram menolak autentikasi bot (401 Unauthorized){}.",
+                loc
+            )),
+            suggestion: Some(
+                "Buka menu Edit Config / .env pada proyek ini, periksa ulang BOT_TOKEN dari @BotFather tanpa spasi tambahan, lalu simpan dan jalankan ulang."
+                    .to_string(),
+            ),
+            file: file.clone(),
+            line: *line,
+            column: *column,
+            raw_snippet: snippet.to_string(),
+        });
+    }
+
+    if lower.contains("409") || lower.contains("terminated by other getupdates") {
+        return Some(ParsedError {
+            matched: true,
+            code: Some("TELEGRAM_CONFLICT".to_string()),
+            severity: Some("warning".to_string()),
+            title: Some("Polling Bot Telegram bentrok (409)".to_string()),
+            summary: Some(format!(
+                "Token bot yang sama sedang melakukan polling getUpdates di perangkat atau server lain{}.",
+                loc
+            )),
+            suggestion: Some(
+                "Hentikan instance bot lain (VPS/Termux/webhook) yang memakai token yang sama sebelum menjalankan di LocalRun."
+                    .to_string(),
+            ),
+            file: file.clone(),
+            line: *line,
+            column: *column,
+            raw_snippet: snippet.to_string(),
+        });
+    }
+
+    Some(ParsedError {
+        matched: true,
+        code: Some("TELEGRAM_API_ERROR".to_string()),
+        severity: Some("warning".to_string()),
+        title: Some("Gangguan API Bot Telegram".to_string()),
+        summary: Some(format!(
+            "Terjadi error saat bot berkomunikasi dengan server Telegram{}.",
+            loc
+        )),
+        suggestion: Some(
+            "Periksa koneksi internet, token bot di .env/config, dan pastikan tidak ada pembatasan rate limit Telegram."
+                .to_string(),
+        ),
+        file: file.clone(),
+        line: *line,
+        column: *column,
+        raw_snippet: snippet.to_string(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]

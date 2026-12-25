@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Bundle
+import android.os.Debug
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
@@ -32,10 +33,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -43,10 +48,14 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * Foreground Service utama LocalRun untuk menjalankan:
  * 1. Local HTTP static web server (via RustBridge).
- * 2. Runtime Node.js embedded untuk bot WhatsApp / script JS (via ProcessBuilder).
+ * 2. Runtime Node.js / Python embedded untuk script JS, Bot WhatsApp, dan Bot Telegram.
  *
- * Menyediakan notifikasi persisten dengan tombol aksi "Stop", opsi WakeLock,
- * serta stream log real-time via SharedFlow/StateFlow dan callback opsional.
+ * Fitur tambahan:
+ * - Notifikasi persisten dengan ringkasan resource (uptime & RAM) dan tombol aksi "Stop".
+ * - Opsi WakeLock agar proses tidak mati saat layar HP dikunci.
+ * - Pencatatan Histori Hosting persisten (SharedPreferences + JSON).
+ * - Auto-Restart saat bot crash (non-zero exit code) dengan hitung mundur di Live Log.
+ * - Auto-load variabel environment dari file `.env` proyek.
  */
 class RunnerForegroundService : Service() {
 
@@ -77,36 +86,67 @@ class RunnerForegroundService : Service() {
         val webServerUrl: String? = null,
         val webServerPort: Int = 0,
         val webRootDir: String? = null,
+        val webProjectId: String? = null,
+        val webProjectName: String? = null,
+        val webStartedAtMillis: Long? = null,
         val botRunning: Boolean = false,
         val botScriptPath: String? = null,
+        val botProjectId: String? = null,
         val botProjectName: String? = null,
+        val botProjectKind: ProjectKind? = null,
+        val botPort: Int = 0,
+        val botRuntimeLabel: String? = null,
+        val botStartedAtMillis: Long? = null,
         val wakeLockEnabled: Boolean = false,
         val wakeLockHeld: Boolean = false,
+        val autoRestartEnabled: Boolean = false,
+        val autoRestartCountdownSec: Int? = null,
+        val autoRestartAttempt: Int = 0,
+        val uptimeSeconds: Long = 0L,
+        val appRamMb: Int = 0,
+        val childRamMb: Int = 0,
         val lastError: RustBridge.ParsedNodeError? = null,
         val statusMessage: String = "Siap dijalankan."
     )
 
-    data class NodeProcessConfig(
-        val nodeBinaryPath: String,
+    data class BotProcessConfig(
+        val binaryPath: String,
         val scriptPath: String,
         val workingDir: String,
-        val projectName: String = "Bot WhatsApp",
+        val projectId: String = "",
+        val projectName: String = "Bot",
+        val projectKind: ProjectKind = ProjectKind.WA_BOT,
+        val runtimeKind: RuntimeKind = RuntimeKind.NODE,
+        val port: Int = LocalProject.DEFAULT_BOT_PORT,
         val args: List<String> = emptyList(),
         val envVars: Map<String, String> = emptyMap(),
         val nativeLibraryDir: String? = null,
-        val tempDir: String? = null
+        val tempDir: String? = null,
+        val isOneShot: Boolean = false
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val webServerMutex = Mutex()
     private val pendingWebStartCount = AtomicInteger(0)
+    private val isStoppingAll = AtomicBoolean(false)
+
     private var wakeLock: PowerManager.WakeLock? = null
-    private var nodeRunner: NodeProcessRunner? = null
-    private var isStoppingAll = AtomicBoolean(false)
+    private var processRunner: ManagedProcessRunner? = null
+    private var monitorJob: Job? = null
+    private var autoRestartJob: Job? = null
+
+    private var activeWebHistoryId: String? = null
+    private var activeBotHistoryId: String? = null
+    private var lastBotConfig: BotProcessConfig? = null
+    private var lastBotStartedAtMillis: Long = 0L
+    private var rapidCrashCount: Int = 0
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        ensureHistoryLoaded(applicationContext)
+        closeDanglingRunningHistory(applicationContext)
+
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
@@ -114,7 +154,12 @@ class RunnerForegroundService : Service() {
         ).apply {
             setReferenceCounted(false)
         }
-        nodeRunner = NodeProcessRunner(
+
+        val prefs = getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+        val savedAutoRestart = prefs.getBoolean(KEY_AUTO_RESTART, false)
+        _state.update { current -> current.copy(autoRestartEnabled = savedAutoRestart) }
+
+        processRunner = ManagedProcessRunner(
             scope = serviceScope,
             onLog = { source, line -> handleIncomingLog(source, line) },
             onExit = { exitCode, requestedStop -> handleBotExited(exitCode, requestedStop) }
@@ -129,7 +174,9 @@ class RunnerForegroundService : Service() {
         when (action) {
             ACTION_START_WEB, ACTION_RESTART_WEB -> {
                 val rootDir = intent.getStringExtra(EXTRA_WEB_ROOT_DIR)
-                val port = intent.getIntExtra(EXTRA_WEB_PORT, 0)
+                val port = intent.getIntExtra(EXTRA_WEB_PORT, LocalProject.DEFAULT_WEB_PORT)
+                val projectId = intent.getStringExtra(EXTRA_PROJECT_ID).orEmpty()
+                val projectName = intent.getStringExtra(EXTRA_PROJECT_NAME) ?: "Website Statis"
                 val enableWakeLock = intent.getBooleanExtra(EXTRA_ENABLE_WAKELOCK, false)
 
                 if (rootDir.isNullOrBlank()) {
@@ -146,8 +193,8 @@ class RunnerForegroundService : Service() {
                 serviceScope.launch {
                     try {
                         webServerMutex.withLock {
-                            // Pastikan server lama benar-benar berhenti sebelum bind proyek baru
                             if (_state.value.webServerRunning || action == ACTION_RESTART_WEB) {
+                                finishActiveWebHistory(HostingStatus.STOPPED)
                                 val stopped = RustBridge.stopWebServerResult()
                                 if (stopped.message.isNotBlank()) {
                                     emitLog(LogSource.SYSTEM, stopped.message)
@@ -156,12 +203,21 @@ class RunnerForegroundService : Service() {
 
                             emitLog(
                                 LogSource.SYSTEM,
-                                "Membuka web server untuk root: $rootDir (port $port)"
+                                "Membuka web server \"$projectName\" -> root: $rootDir (port $port)"
                             )
 
                             val result = RustBridge.startWebServerResult(rootDir, port)
                             if (result.ok && result.running) {
                                 val effectiveRoot = result.rootDir ?: rootDir
+                                val startedAt = System.currentTimeMillis()
+                                activeWebHistoryId = startHistoryRecord(
+                                    projectId = projectId,
+                                    projectName = projectName,
+                                    projectKind = ProjectKind.STATIC_WEB,
+                                    port = result.port,
+                                    startedAtMillis = startedAt
+                                )
+
                                 _state.update { current ->
                                     val newMode = resolveMode(webRunning = true, botRunning = current.botRunning)
                                     current.copy(
@@ -170,18 +226,33 @@ class RunnerForegroundService : Service() {
                                         webServerUrl = result.url,
                                         webServerPort = result.port,
                                         webRootDir = effectiveRoot,
+                                        webProjectId = projectId.ifBlank { null },
+                                        webProjectName = projectName,
+                                        webStartedAtMillis = startedAt,
                                         statusMessage = result.message
                                     )
                                 }
                                 emitLog(LogSource.SYSTEM, result.message)
+                                startResourceMonitor()
                                 refreshNotification()
                             } else {
+                                startHistoryRecord(
+                                    projectId = projectId,
+                                    projectName = projectName,
+                                    projectKind = ProjectKind.STATIC_WEB,
+                                    port = port,
+                                    startedAtMillis = System.currentTimeMillis(),
+                                    immediateStatus = HostingStatus.ERROR
+                                )
                                 _state.update { current ->
                                     current.copy(
                                         webServerRunning = false,
                                         webServerUrl = null,
                                         webServerPort = 0,
                                         webRootDir = null,
+                                        webProjectId = null,
+                                        webProjectName = null,
+                                        webStartedAtMillis = null,
                                         statusMessage = result.message
                                     )
                                 }
@@ -198,6 +269,7 @@ class RunnerForegroundService : Service() {
             ACTION_STOP_WEB -> {
                 serviceScope.launch {
                     webServerMutex.withLock {
+                        finishActiveWebHistory(HostingStatus.STOPPED)
                         val result = RustBridge.stopWebServerResult()
                         _state.update { current ->
                             val newMode = resolveMode(webRunning = false, botRunning = current.botRunning)
@@ -207,6 +279,9 @@ class RunnerForegroundService : Service() {
                                 webServerUrl = null,
                                 webServerPort = 0,
                                 webRootDir = null,
+                                webProjectId = null,
+                                webProjectName = null,
+                                webStartedAtMillis = null,
                                 statusMessage = result.message
                             )
                         }
@@ -217,19 +292,34 @@ class RunnerForegroundService : Service() {
             }
 
             ACTION_START_BOT -> {
-                val nodeBinaryPath = intent.getStringExtra(EXTRA_NODE_BINARY_PATH)
+                val binaryPath = intent.getStringExtra(EXTRA_NODE_BINARY_PATH)
                 val scriptPath = intent.getStringExtra(EXTRA_BOT_SCRIPT_PATH)
                 val workingDir = intent.getStringExtra(EXTRA_BOT_WORKING_DIR)
-                val projectName = intent.getStringExtra(EXTRA_BOT_PROJECT_NAME) ?: "Bot WhatsApp"
+                val projectId = intent.getStringExtra(EXTRA_PROJECT_ID).orEmpty()
+                val projectName = intent.getStringExtra(EXTRA_BOT_PROJECT_NAME) ?: "Bot"
+                val projectKindName = intent.getStringExtra(EXTRA_PROJECT_KIND) ?: ProjectKind.WA_BOT.name
+                val runtimeKindName = intent.getStringExtra(EXTRA_RUNTIME_KIND) ?: RuntimeKind.NODE.name
+                val port = intent.getIntExtra(EXTRA_WEB_PORT, LocalProject.DEFAULT_BOT_PORT)
                 val args = intent.getStringArrayListExtra(EXTRA_BOT_ARGS) ?: emptyList()
                 val envVars = readStringMapFromBundle(intent.getBundleExtra(EXTRA_BOT_ENV))
                 val enableWakeLock = intent.getBooleanExtra(EXTRA_ENABLE_WAKELOCK, true)
+                val autoRestartExtra = if (intent.hasExtra(EXTRA_AUTO_RESTART)) {
+                    intent.getBooleanExtra(EXTRA_AUTO_RESTART, _state.value.autoRestartEnabled)
+                } else {
+                    _state.value.autoRestartEnabled
+                }
+                val isOneShot = intent.getBooleanExtra(EXTRA_IS_ONE_SHOT, false)
 
-                if (nodeBinaryPath.isNullOrBlank() || scriptPath.isNullOrBlank()) {
-                    emitLog(LogSource.SYSTEM, "Path binary Node.js atau script bot belum diatur.")
+                if (binaryPath.isNullOrBlank() || scriptPath.isNullOrBlank()) {
+                    emitLog(LogSource.SYSTEM, "Path binary runtime atau script bot belum diatur.")
                     stopIfIdle()
                     return START_NOT_STICKY
                 }
+
+                val projectKind = runCatching { ProjectKind.valueOf(projectKindName) }
+                    .getOrDefault(ProjectKind.WA_BOT)
+                val runtimeKind = runCatching { RuntimeKind.valueOf(runtimeKindName) }
+                    .getOrDefault(RuntimeKind.NODE)
 
                 val resolvedWorkDir = if (workingDir.isNullOrBlank()) {
                     File(scriptPath).parent ?: filesDir.absolutePath
@@ -237,54 +327,43 @@ class RunnerForegroundService : Service() {
                     workingDir
                 }
 
+                cancelAutoRestart("Memulai proses baru...")
                 isStoppingAll.set(false)
+                rapidCrashCount = 0
+                setAutoRestartInternal(autoRestartExtra)
                 promoteToForeground(buildNotification("Menjalankan $projectName..."))
                 updateWakeLock(enableWakeLock)
 
-                val config = NodeProcessConfig(
-                    nodeBinaryPath = nodeBinaryPath,
+                val config = BotProcessConfig(
+                    binaryPath = binaryPath,
                     scriptPath = scriptPath,
                     workingDir = resolvedWorkDir,
+                    projectId = projectId,
                     projectName = projectName,
+                    projectKind = projectKind,
+                    runtimeKind = runtimeKind,
+                    port = port,
                     args = args,
                     envVars = envVars,
                     nativeLibraryDir = applicationInfo.nativeLibraryDir,
-                    tempDir = cacheDir.absolutePath
+                    tempDir = cacheDir.absolutePath,
+                    isOneShot = isOneShot
                 )
 
-                serviceScope.launch {
-                    val startResult = nodeRunner?.start(config)
-                        ?: Result.failure(IllegalStateException("NodeProcessRunner belum siap."))
+                if (!isOneShot) {
+                    lastBotConfig = config
+                }
 
-                    startResult.onSuccess {
-                        _state.update { current ->
-                            val newMode = resolveMode(webRunning = current.webServerRunning, botRunning = true)
-                            current.copy(
-                                mode = newMode,
-                                botRunning = true,
-                                botScriptPath = scriptPath,
-                                botProjectName = projectName,
-                                lastError = null,
-                                statusMessage = "$projectName sedang berjalan."
-                            )
-                        }
-                        emitLog(LogSource.SYSTEM, "Proses Node.js dimulai: $projectName ($scriptPath)")
-                        refreshNotification()
-                    }.onFailure { error ->
-                        val message = error.message ?: "Gagal menjalankan runtime Node.js."
-                        _state.update { current ->
-                            current.copy(
-                                botRunning = false,
-                                statusMessage = message
-                            )
-                        }
-                        emitLog(LogSource.STDERR, message)
-                        stopIfIdle()
+                serviceScope.launch {
+                    if (processRunner?.isRunning() == true) {
+                        stopBotInternal()
                     }
+                    launchBotProcess(config, attempt = 0)
                 }
             }
 
             ACTION_STOP_BOT -> {
+                cancelAutoRestart("Auto-restart dibatalkan oleh pengguna.")
                 serviceScope.launch {
                     stopBotInternal()
                     stopIfIdle()
@@ -297,6 +376,15 @@ class RunnerForegroundService : Service() {
                 refreshNotification()
             }
 
+            ACTION_SET_AUTO_RESTART -> {
+                val enable = intent.getBooleanExtra(EXTRA_AUTO_RESTART, false)
+                setAutoRestartInternal(enable)
+                if (!enable) {
+                    cancelAutoRestart("Auto-restart dinonaktifkan.")
+                }
+                refreshNotification()
+            }
+
             ACTION_STOP_ALL -> {
                 stopAllInternal()
             }
@@ -306,18 +394,22 @@ class RunnerForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        cancelAutoRestart(null)
+        stopResourceMonitor()
         releaseWakeLock()
-        nodeRunner?.forceKillSync()
+        finishActiveBotHistory(HostingStatus.STOPPED)
+        finishActiveWebHistory(HostingStatus.STOPPED)
+        processRunner?.forceKillSync()
         if (_state.value.webServerRunning) {
             RustBridge.stopWebServerResult()
         }
+        val keepAutoRestart = _state.value.autoRestartEnabled
         _state.update {
             RunnerState(
                 mode = RunnerMode.IDLE,
-                webServerRunning = false,
-                botRunning = false,
                 wakeLockEnabled = false,
                 wakeLockHeld = false,
+                autoRestartEnabled = keepAutoRestart,
                 statusMessage = "Layanan LocalRun dihentikan."
             )
         }
@@ -325,20 +417,103 @@ class RunnerForegroundService : Service() {
         super.onDestroy()
     }
 
+    private suspend fun launchBotProcess(config: BotProcessConfig, attempt: Int) {
+        val mergedEnv = LinkedHashMap<String, String>()
+        // Muat variabel .env otomatis dari folder proyek jika tersedia
+        val dotEnvVars = parseDotEnvFile(File(config.workingDir, ".env"))
+        mergedEnv.putAll(dotEnvVars)
+        if (config.port > 0 && !mergedEnv.containsKey("PORT")) {
+            mergedEnv["PORT"] = config.port.toString()
+        }
+        mergedEnv.putAll(config.envVars)
+
+        val effectiveConfig = config.copy(envVars = mergedEnv)
+        val startResult = processRunner?.start(effectiveConfig)
+            ?: Result.failure(IllegalStateException("ManagedProcessRunner belum siap."))
+
+        startResult.onSuccess {
+            val startedAt = System.currentTimeMillis()
+            lastBotStartedAtMillis = startedAt
+            if (!config.isOneShot) {
+                activeBotHistoryId = startHistoryRecord(
+                    projectId = config.projectId,
+                    projectName = config.projectName,
+                    projectKind = config.projectKind,
+                    port = config.port,
+                    startedAtMillis = startedAt
+                )
+            }
+            _state.update { current ->
+                val newMode = resolveMode(webRunning = current.webServerRunning, botRunning = true)
+                current.copy(
+                    mode = newMode,
+                    botRunning = true,
+                    botScriptPath = config.scriptPath,
+                    botProjectId = config.projectId.ifBlank { null },
+                    botProjectName = config.projectName,
+                    botProjectKind = config.projectKind,
+                    botPort = config.port,
+                    botRuntimeLabel = config.runtimeKind.label,
+                    botStartedAtMillis = startedAt,
+                    autoRestartCountdownSec = null,
+                    autoRestartAttempt = attempt,
+                    lastError = if (attempt == 0) null else current.lastError,
+                    statusMessage = "${config.projectName} sedang berjalan (${config.runtimeKind.label})."
+                )
+            }
+            val envHint = if (dotEnvVars.isNotEmpty()) " (${dotEnvVars.size} variabel .env dimuat)" else ""
+            val attemptHint = if (attempt > 0) " [auto-restart #$attempt]" else ""
+            emitLog(
+                LogSource.SYSTEM,
+                "Proses ${config.runtimeKind.label} dimulai: ${config.projectName}$attemptHint$envHint"
+            )
+            startResourceMonitor()
+            refreshNotification()
+        }.onFailure { error ->
+            val message = error.message ?: "Gagal menjalankan runtime ${config.runtimeKind.label}."
+            if (!config.isOneShot) {
+                startHistoryRecord(
+                    projectId = config.projectId,
+                    projectName = config.projectName,
+                    projectKind = config.projectKind,
+                    port = config.port,
+                    startedAtMillis = System.currentTimeMillis(),
+                    immediateStatus = HostingStatus.ERROR
+                )
+            }
+            _state.update { current ->
+                current.copy(
+                    botRunning = false,
+                    autoRestartCountdownSec = null,
+                    statusMessage = message
+                )
+            }
+            emitLog(LogSource.STDERR, message)
+            stopIfIdle()
+        }
+    }
+
     private suspend fun stopBotInternal() {
-        val runner = nodeRunner ?: return
+        val runner = processRunner ?: return
         if (!runner.isRunning() && !_state.value.botRunning) {
             return
         }
-        emitLog(LogSource.SYSTEM, "Menghentikan proses bot Node.js...")
+        emitLog(LogSource.SYSTEM, "Menghentikan proses ${_state.value.botRuntimeLabel ?: "bot"}...")
         runner.stopGracefully(timeoutMillis = 3_000L)
+        finishActiveBotHistory(HostingStatus.STOPPED)
         _state.update { current ->
             val newMode = resolveMode(webRunning = current.webServerRunning, botRunning = false)
             current.copy(
                 mode = newMode,
                 botRunning = false,
                 botScriptPath = null,
+                botProjectId = null,
                 botProjectName = null,
+                botProjectKind = null,
+                botPort = 0,
+                botRuntimeLabel = null,
+                botStartedAtMillis = null,
+                childRamMb = 0,
                 statusMessage = "Proses bot dihentikan."
             )
         }
@@ -348,29 +523,31 @@ class RunnerForegroundService : Service() {
         if (!isStoppingAll.compareAndSet(false, true)) {
             return
         }
+        cancelAutoRestart(null)
         serviceScope.launch {
             emitLog(LogSource.SYSTEM, "Menghentikan seluruh proses LocalRun...")
             stopBotInternal()
 
-            val serverResult = RustBridge.stopWebServerResult()
-            if (serverResult.message.isNotBlank()) {
-                emitLog(LogSource.SYSTEM, serverResult.message)
+            webServerMutex.withLock {
+                finishActiveWebHistory(HostingStatus.STOPPED)
+                val serverResult = RustBridge.stopWebServerResult()
+                if (serverResult.message.isNotBlank()) {
+                    emitLog(LogSource.SYSTEM, serverResult.message)
+                }
             }
 
+            stopResourceMonitor()
             releaseWakeLock()
-            _state.update {
+            val keepAutoRestart = _state.value.autoRestartEnabled
+            _state.update { current ->
                 RunnerState(
                     mode = RunnerMode.IDLE,
                     webServerRunning = false,
-                    webServerUrl = null,
-                    webServerPort = 0,
-                    webRootDir = null,
                     botRunning = false,
-                    botScriptPath = null,
-                    botProjectName = null,
                     wakeLockEnabled = false,
                     wakeLockHeld = false,
-                    lastError = it.lastError,
+                    autoRestartEnabled = keepAutoRestart,
+                    lastError = current.lastError,
                     statusMessage = "Semua proses dihentikan."
                 )
             }
@@ -380,7 +557,30 @@ class RunnerForegroundService : Service() {
     }
 
     private fun handleBotExited(exitCode: Int, requestedStop: Boolean) {
-        val projectLabel = _state.value.botProjectName ?: "Bot WhatsApp"
+        val currentSnapshot = _state.value
+        val projectLabel = currentSnapshot.botProjectName ?: "Bot"
+        val isCrash = !requestedStop && exitCode != 0
+        val finalStatus = when {
+            requestedStop -> HostingStatus.STOPPED
+            exitCode == 0 -> HostingStatus.COMPLETED
+            else -> HostingStatus.ERROR
+        }
+
+        val lastConfig = lastBotConfig
+        val canAutoRestart = isCrash &&
+            currentSnapshot.autoRestartEnabled &&
+            !isStoppingAll.get() &&
+            lastConfig != null &&
+            !lastConfig.isOneShot
+
+        val ranDurationMs = if (lastBotStartedAtMillis > 0L) {
+            System.currentTimeMillis() - lastBotStartedAtMillis
+        } else {
+            0L
+        }
+
+        finishActiveBotHistory(finalStatus)
+
         val message = when {
             requestedStop -> "$projectLabel dihentikan oleh pengguna."
             exitCode == 0 -> "$projectLabel selesai berjalan (exit code 0)."
@@ -393,14 +593,101 @@ class RunnerForegroundService : Service() {
                 mode = newMode,
                 botRunning = false,
                 botScriptPath = null,
+                botProjectId = null,
                 botProjectName = null,
+                botProjectKind = null,
+                botPort = 0,
+                botRuntimeLabel = null,
+                botStartedAtMillis = null,
+                childRamMb = 0,
                 statusMessage = message
             )
         }
 
-        val source = if (!requestedStop && exitCode != 0) LogSource.STDERR else LogSource.SYSTEM
+        val source = if (isCrash) LogSource.STDERR else LogSource.SYSTEM
         emitLog(source, message)
+
+        if (canAutoRestart && lastConfig != null) {
+            if (ranDurationMs >= STABLE_RUN_THRESHOLD_MS) {
+                rapidCrashCount = 0
+            }
+            rapidCrashCount += 1
+
+            if (rapidCrashCount <= MAX_RAPID_CRASH_RESTARTS) {
+                scheduleAutoRestart(lastConfig, rapidCrashCount)
+                return
+            } else {
+                emitLog(
+                    LogSource.STDERR,
+                    "Auto-restart dihentikan sementara karena crash berulang $MAX_RAPID_CRASH_RESTARTS kali berturut-turut. Periksa tab Error Guide."
+                )
+            }
+        }
+
         stopIfIdle()
+    }
+
+    private fun scheduleAutoRestart(config: BotProcessConfig, attempt: Int) {
+        autoRestartJob?.cancel()
+        autoRestartJob = serviceScope.launch {
+            try {
+                for (sec in AUTO_RESTART_DELAY_SECONDS downTo 1) {
+                    if (!isActive || !_state.value.autoRestartEnabled || isStoppingAll.get()) {
+                        _state.update { it.copy(autoRestartCountdownSec = null) }
+                        stopIfIdle()
+                        return@launch
+                    }
+                    _state.update {
+                        it.copy(
+                            autoRestartCountdownSec = sec,
+                            autoRestartAttempt = attempt,
+                            statusMessage = "Auto-restart ${config.projectName} dalam $sec detik..."
+                        )
+                    }
+                    emitLog(
+                        LogSource.SYSTEM,
+                        "Auto-restart #${attempt}: menjalankan ulang \"${config.projectName}\" dalam $sec detik..."
+                    )
+                    refreshNotification()
+                    delay(1_000L)
+                }
+
+                _state.update { it.copy(autoRestartCountdownSec = null) }
+                if (!_state.value.autoRestartEnabled || isStoppingAll.get()) {
+                    stopIfIdle()
+                    return@launch
+                }
+
+                launchBotProcess(config, attempt = attempt)
+            } catch (_: CancellationException) {
+                _state.update { it.copy(autoRestartCountdownSec = null) }
+            }
+        }
+    }
+
+    private fun cancelAutoRestart(logMessage: String?) {
+        val hadJob = autoRestartJob?.isActive == true
+        autoRestartJob?.cancel()
+        autoRestartJob = null
+        if (_state.value.autoRestartCountdownSec != null || hadJob) {
+            _state.update {
+                it.copy(
+                    autoRestartCountdownSec = null,
+                    autoRestartAttempt = 0
+                )
+            }
+            if (!logMessage.isNullOrBlank()) {
+                emitLog(LogSource.SYSTEM, logMessage)
+            }
+        }
+    }
+
+    private fun setAutoRestartInternal(enabled: Boolean) {
+        getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_AUTO_RESTART, enabled)
+            .apply()
+        _state.update { current -> current.copy(autoRestartEnabled = enabled) }
     }
 
     private fun handleIncomingLog(source: LogSource, line: String) {
@@ -414,14 +701,199 @@ class RunnerForegroundService : Service() {
         emitLog(source, line, matchedError)
     }
 
+    private fun startResourceMonitor() {
+        if (monitorJob?.isActive == true) {
+            return
+        }
+        monitorJob = serviceScope.launch {
+            var tick = 0
+            while (isActive) {
+                val snapshot = _state.value
+                val isAnyRunning = snapshot.webServerRunning ||
+                    snapshot.botRunning ||
+                    snapshot.autoRestartCountdownSec != null
+                if (!isAnyRunning) {
+                    _state.update {
+                        it.copy(uptimeSeconds = 0L, childRamMb = 0)
+                    }
+                    break
+                }
+
+                val now = System.currentTimeMillis()
+                val earliestStart = listOfNotNull(
+                    if (snapshot.webServerRunning) snapshot.webStartedAtMillis else null,
+                    if (snapshot.botRunning) snapshot.botStartedAtMillis else null
+                ).minOrNull()
+                val uptimeSec = if (earliestStart != null && now >= earliestStart) {
+                    (now - earliestStart) / 1_000L
+                } else {
+                    0L
+                }
+
+                val appRamMb = readAppRamMb()
+                val childRamMb = if (snapshot.botRunning) {
+                    readChildProcessRamMb(processRunner?.currentPid())
+                } else {
+                    0
+                }
+
+                _state.update { current ->
+                    current.copy(
+                        uptimeSeconds = uptimeSec,
+                        appRamMb = appRamMb,
+                        childRamMb = childRamMb
+                    )
+                }
+
+                // Perbarui notifikasi tiap ~6 detik agar informatif tapi hemat baterai
+                if (tick % 3 == 0) {
+                    refreshNotification()
+                }
+                tick++
+                delay(2_000L)
+            }
+        }
+    }
+
+    private fun stopResourceMonitor() {
+        monitorJob?.cancel()
+        monitorJob = null
+    }
+
+    private fun readAppRamMb(): Int {
+        return try {
+            val memInfo = Debug.MemoryInfo()
+            Debug.getMemoryInfo(memInfo)
+            val totalPssKb = memInfo.totalPss
+            if (totalPssKb > 0) {
+                totalPssKb / 1024
+            } else {
+                val runtime = Runtime.getRuntime()
+                ((runtime.totalMemory() - runtime.freeMemory()) / (1024L * 1024L)).toInt()
+            }
+        } catch (_: Throwable) {
+            val runtime = Runtime.getRuntime()
+            ((runtime.totalMemory() - runtime.freeMemory()) / (1024L * 1024L)).toInt()
+        }
+    }
+
+    private fun readChildProcessRamMb(pid: Long?): Int {
+        if (pid == null || pid <= 0L) {
+            return 0
+        }
+        return try {
+            val statusFile = File("/proc/$pid/status")
+            if (!statusFile.canRead()) {
+                return 0
+            }
+            var rssKb = 0L
+            statusFile.useLines { lines ->
+                for (line in lines) {
+                    if (line.startsWith("VmRSS:")) {
+                        val number = line.substringAfter("VmRSS:")
+                            .trim()
+                            .substringBefore(' ')
+                            .toLongOrNull()
+                        if (number != null) {
+                            rssKb = number
+                        }
+                        break
+                    }
+                }
+            }
+            (rssKb / 1024L).toInt()
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    private fun parseDotEnvFile(envFile: File): Map<String, String> {
+        if (!envFile.isFile || !envFile.canRead()) {
+            return emptyMap()
+        }
+        val result = LinkedHashMap<String, String>()
+        runCatching {
+            envFile.readLines(Charsets.UTF_8).forEach { rawLine ->
+                val line = rawLine.trim()
+                if (line.isEmpty() || line.startsWith("#")) {
+                    return@forEach
+                }
+                val cleaned = if (line.startsWith("export ")) {
+                    line.removePrefix("export ").trim()
+                } else {
+                    line
+                }
+                val eqIndex = cleaned.indexOf('=')
+                if (eqIndex <= 0) {
+                    return@forEach
+                }
+                val key = cleaned.substring(0, eqIndex).trim()
+                if (key.isEmpty() || !key.matches(Regex("[A-Za-z_][A-Za-z0-9_]*"))) {
+                    return@forEach
+                }
+                var value = cleaned.substring(eqIndex + 1).trim()
+                if ((value.startsWith("\"") && value.endsWith("\"") && value.length >= 2) ||
+                    (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+                ) {
+                    value = value.substring(1, value.length - 1)
+                }
+                result[key] = value
+            }
+        }
+        return result
+    }
+
+    private fun startHistoryRecord(
+        projectId: String,
+        projectName: String,
+        projectKind: ProjectKind,
+        port: Int,
+        startedAtMillis: Long,
+        immediateStatus: HostingStatus = HostingStatus.RUNNING
+    ): String {
+        val entry = HostingHistoryEntry(
+            id = UUID.randomUUID().toString(),
+            projectId = projectId,
+            projectName = projectName,
+            projectKind = projectKind,
+            port = port,
+            startedAtMillis = startedAtMillis,
+            stoppedAtMillis = if (immediateStatus == HostingStatus.RUNNING) null else startedAtMillis,
+            durationMillis = 0L,
+            status = immediateStatus
+        )
+        prependHistoryEntry(applicationContext, entry)
+        return entry.id
+    }
+
+    private fun finishActiveWebHistory(status: HostingStatus) {
+        val id = activeWebHistoryId ?: return
+        activeWebHistoryId = null
+        finalizeHistoryEntry(applicationContext, id, status)
+    }
+
+    private fun finishActiveBotHistory(status: HostingStatus) {
+        val id = activeBotHistoryId ?: return
+        activeBotHistoryId = null
+        finalizeHistoryEntry(applicationContext, id, status)
+    }
+
     private fun stopIfIdle() {
         val current = _state.value
-        if (!current.webServerRunning && !current.botRunning && pendingWebStartCount.get() == 0) {
+        val waitingRestart = autoRestartJob?.isActive == true || current.autoRestartCountdownSec != null
+        if (!current.webServerRunning &&
+            !current.botRunning &&
+            !waitingRestart &&
+            pendingWebStartCount.get() == 0
+        ) {
+            stopResourceMonitor()
             releaseWakeLock()
             _state.update {
                 it.copy(
                     mode = RunnerMode.IDLE,
-                    wakeLockHeld = false
+                    wakeLockHeld = false,
+                    uptimeSeconds = 0L,
+                    childRamMb = 0
                 )
             }
             removeForegroundAndStop()
@@ -472,8 +944,7 @@ class RunnerForegroundService : Service() {
             if (lock.isHeld) {
                 lock.release()
             }
-        } catch (error: RuntimeException) {
-            // WakeLock mungkin sudah dilepas oleh sistem
+        } catch (_: RuntimeException) {
         }
     }
 
@@ -484,7 +955,7 @@ class RunnerForegroundService : Service() {
                 "LocalRun Aktif",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Menampilkan status server preview lokal dan bot WhatsApp yang sedang aktif."
+                description = "Menampilkan status server preview lokal dan bot yang sedang aktif."
                 setShowBadge(false)
             }
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -527,12 +998,33 @@ class RunnerForegroundService : Service() {
 
         val title = when (current.mode) {
             RunnerMode.WEB_SERVER -> "LocalRun • Web Server Aktif"
-            RunnerMode.NODE_BOT -> "LocalRun • Bot WhatsApp Aktif"
+            RunnerMode.NODE_BOT -> "LocalRun • ${current.botProjectKind?.shortLabel ?: "Bot"} Aktif"
             RunnerMode.BOTH -> "LocalRun • Server & Bot Aktif"
-            RunnerMode.IDLE -> "LocalRun"
+            RunnerMode.IDLE -> if (current.autoRestartCountdownSec != null) {
+                "LocalRun • Auto-Restart"
+            } else {
+                "LocalRun"
+            }
         }
 
         val contentText = overrideText ?: buildStatusText(current)
+        val totalRam = current.appRamMb + current.childRamMb
+        val metricsParts = mutableListOf<String>()
+        if (current.uptimeSeconds > 0L) {
+            metricsParts.add("Up ${formatDurationCompact(current.uptimeSeconds)}")
+        }
+        if (totalRam > 0) {
+            metricsParts.add("RAM ${totalRam}MB")
+        }
+        if (current.wakeLockHeld) {
+            metricsParts.add("WakeLock")
+        }
+
+        val fullText = if (metricsParts.isEmpty()) {
+            contentText
+        } else {
+            "$contentText\n${metricsParts.joinToString(" • ")}"
+        }
 
         val openAppIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -554,13 +1046,11 @@ class RunnerForegroundService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val wakeLockSuffix = if (current.wakeLockHeld) " • WakeLock ON" else ""
-
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle(title)
-            .setContentText(contentText + wakeLockSuffix)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText + wakeLockSuffix))
+            .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(fullText))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -575,12 +1065,16 @@ class RunnerForegroundService : Service() {
     }
 
     private fun buildStatusText(state: RunnerState): String {
+        val countdown = state.autoRestartCountdownSec
+        if (countdown != null && !state.botRunning) {
+            return "Menjalankan ulang bot dalam ${countdown} detik..."
+        }
         val parts = mutableListOf<String>()
         if (state.webServerRunning) {
             parts.add("Web: ${state.webServerUrl ?: "127.0.0.1:${state.webServerPort}"}")
         }
         if (state.botRunning) {
-            parts.add("Bot: ${state.botProjectName ?: "Node.js"}")
+            parts.add("${state.botProjectKind?.shortLabel ?: "Bot"}: ${state.botProjectName ?: "Aktif"}")
         }
         return if (parts.isEmpty()) {
             state.statusMessage
@@ -613,16 +1107,17 @@ class RunnerForegroundService : Service() {
     }
 
     /**
-     * Wrapper ProcessBuilder untuk menjalankan binary Node.js embedded
+     * Wrapper ProcessBuilder untuk menjalankan binary Node.js atau Python embedded
      * dan membaca stdout/stderr secara real-time.
      */
-    class NodeProcessRunner(
+    class ManagedProcessRunner(
         private val scope: CoroutineScope,
         private val onLog: (LogSource, String) -> Unit,
         private val onExit: (exitCode: Int, requestedStop: Boolean) -> Unit
     ) {
         private val lock = Any()
         private var process: Process? = null
+        private var processPid: Long? = null
         private var stdoutJob: Job? = null
         private var stderrJob: Job? = null
         private var watchJob: Job? = null
@@ -635,25 +1130,31 @@ class RunnerForegroundService : Service() {
             }
         }
 
-        fun start(config: NodeProcessConfig): Result<Unit> {
+        fun currentPid(): Long? {
+            synchronized(lock) {
+                return processPid
+            }
+        }
+
+        fun start(config: BotProcessConfig): Result<Unit> {
             synchronized(lock) {
                 if (process != null && isProcessAlive(process!!)) {
                     return Result.failure(
-                        IllegalStateException("Proses Node.js masih berjalan. Hentikan dulu sebelum menjalankan yang baru.")
+                        IllegalStateException("Proses bot masih berjalan. Hentikan dulu sebelum menjalankan yang baru.")
                     )
                 }
 
-                val nodeBinary = File(config.nodeBinaryPath)
-                if (!nodeBinary.exists() || !nodeBinary.isFile) {
+                val binaryFile = File(config.binaryPath)
+                if (!binaryFile.exists() || !binaryFile.isFile) {
                     return Result.failure(
-                        IllegalStateException("Binary Node.js tidak ditemukan di: ${config.nodeBinaryPath}")
+                        IllegalStateException("Binary ${config.runtimeKind.label} tidak ditemukan di: ${config.binaryPath}")
                     )
                 }
-                if (!nodeBinary.canExecute()) {
-                    val chmodOk = nodeBinary.setExecutable(true, true)
-                    if (!chmodOk && !nodeBinary.canExecute()) {
+                if (!binaryFile.canExecute()) {
+                    val chmodOk = binaryFile.setExecutable(true, true)
+                    if (!chmodOk && !binaryFile.canExecute()) {
                         return Result.failure(
-                            IllegalStateException("Binary Node.js tidak memiliki izin eksekusi: ${config.nodeBinaryPath}")
+                            IllegalStateException("Binary ${config.runtimeKind.label} tidak memiliki izin eksekusi: ${config.binaryPath}")
                         )
                     }
                 }
@@ -661,19 +1162,19 @@ class RunnerForegroundService : Service() {
                 val scriptFile = File(config.scriptPath)
                 if (!scriptFile.exists() || !scriptFile.isFile) {
                     return Result.failure(
-                        IllegalStateException("File script bot tidak ditemukan di: ${config.scriptPath}")
+                        IllegalStateException("File script tidak ditemukan di: ${config.scriptPath}")
                     )
                 }
 
                 val workDir = File(config.workingDir)
                 if (!workDir.exists() || !workDir.isDirectory) {
                     return Result.failure(
-                        IllegalStateException("Folder kerja bot tidak ditemukan di: ${config.workingDir}")
+                        IllegalStateException("Folder kerja tidak ditemukan di: ${config.workingDir}")
                     )
                 }
 
                 val command = ArrayList<String>(2 + config.args.size)
-                command.add(nodeBinary.absolutePath)
+                command.add(binaryFile.absolutePath)
                 command.add(scriptFile.absolutePath)
                 command.addAll(config.args)
 
@@ -683,24 +1184,36 @@ class RunnerForegroundService : Service() {
 
                 val env = builder.environment()
                 env["HOME"] = workDir.absolutePath
-                env["NODE_ENV"] = config.envVars["NODE_ENV"] ?: "production"
+                when (config.runtimeKind) {
+                    RuntimeKind.NODE -> {
+                        env["NODE_ENV"] = config.envVars["NODE_ENV"] ?: "production"
+                    }
+
+                    RuntimeKind.PYTHON -> {
+                        env["PYTHONUNBUFFERED"] = "1"
+                        env["PYTHONDONTWRITEBYTECODE"] = "1"
+                    }
+
+                    RuntimeKind.STATIC -> Unit
+                }
+
                 if (!config.tempDir.isNullOrBlank()) {
                     env["TMPDIR"] = config.tempDir
                     env["TMP"] = config.tempDir
                 }
 
                 val existingPath = env["PATH"].orEmpty()
-                val nodeParent = nodeBinary.parent
-                if (!nodeParent.isNullOrBlank()) {
-                    env["PATH"] = if (existingPath.isBlank()) nodeParent else "$nodeParent:$existingPath"
+                val binParent = binaryFile.parent
+                if (!binParent.isNullOrBlank()) {
+                    env["PATH"] = if (existingPath.isBlank()) binParent else "$binParent:$existingPath"
                 }
 
                 val ldPaths = mutableListOf<String>()
                 if (!config.nativeLibraryDir.isNullOrBlank()) {
                     ldPaths.add(config.nativeLibraryDir)
                 }
-                if (!nodeParent.isNullOrBlank() && nodeParent != config.nativeLibraryDir) {
-                    ldPaths.add(nodeParent)
+                if (!binParent.isNullOrBlank() && binParent != config.nativeLibraryDir) {
+                    ldPaths.add(binParent)
                 }
                 val existingLd = env["LD_LIBRARY_PATH"].orEmpty()
                 if (existingLd.isNotBlank()) {
@@ -720,11 +1233,14 @@ class RunnerForegroundService : Service() {
                     builder.start()
                 } catch (error: Throwable) {
                     return Result.failure(
-                        IllegalStateException("Gagal menjalankan Node.js: ${error.message ?: error::class.simpleName}")
+                        IllegalStateException(
+                            "Gagal menjalankan ${config.runtimeKind.label}: ${error.message ?: error::class.simpleName}"
+                        )
                     )
                 }
 
                 process = startedProcess
+                processPid = extractPidSafely(startedProcess)
                 stdoutJob = scope.launch {
                     readStreamLoop(startedProcess.inputStream, LogSource.STDOUT)
                 }
@@ -734,9 +1250,9 @@ class RunnerForegroundService : Service() {
                 watchJob = scope.launch {
                     val exitCode = try {
                         startedProcess.waitFor()
-                    } catch (error: InterruptedException) {
+                    } catch (_: InterruptedException) {
                         -1
-                    } catch (error: CancellationException) {
+                    } catch (_: CancellationException) {
                         return@launch
                     }
 
@@ -747,6 +1263,7 @@ class RunnerForegroundService : Service() {
                     synchronized(lock) {
                         if (process === startedProcess) {
                             process = null
+                            processPid = null
                             stdoutJob = null
                             stderrJob = null
                             watchJob = null
@@ -799,6 +1316,7 @@ class RunnerForegroundService : Service() {
                 stopRequested.set(true)
                 targetProcess = process
                 process = null
+                processPid = null
                 stdoutJob?.cancel()
                 stderrJob?.cancel()
                 watchJob?.cancel()
@@ -824,7 +1342,6 @@ class RunnerForegroundService : Service() {
                     }
                 }
             } catch (_: CancellationException) {
-                // Pembacaan dihentikan saat service/proses dimatikan
             } catch (error: Throwable) {
                 if (!stopRequested.get()) {
                     onLog(LogSource.SYSTEM, "Stream $source terputus: ${error.message}")
@@ -840,6 +1357,18 @@ class RunnerForegroundService : Service() {
                 true
             }
         }
+
+        private fun extractPidSafely(target: Process): Long? {
+            return runCatching {
+                val field = target.javaClass.getDeclaredField("pid")
+                field.isAccessible = true
+                when (val raw = field.get(target)) {
+                    is Int -> raw.toLong()
+                    is Long -> raw
+                    else -> null
+                }
+            }.getOrNull()
+        }
     }
 
     companion object {
@@ -849,7 +1378,18 @@ class RunnerForegroundService : Service() {
         private const val WAKELOCK_TAG = "LocalRun::RunnerWakeLock"
         private const val REQUEST_OPEN_APP = 100
         private const val REQUEST_STOP_ALL = 101
-        private const val MAX_LOG_HISTORY = 500
+        private const val MAX_LOG_HISTORY = 600
+        private const val MAX_HOSTING_HISTORY = 100
+
+        private const val AUTO_RESTART_DELAY_SECONDS = 4
+        private const val MAX_RAPID_CRASH_RESTARTS = 5
+        private const val STABLE_RUN_THRESHOLD_MS = 30_000L
+
+        private const val PREFS_SETTINGS = "localrun_runner_settings"
+        private const val KEY_AUTO_RESTART = "auto_restart_enabled"
+
+        private const val PREFS_HISTORY = "localrun_hosting_history"
+        private const val KEY_HISTORY_JSON = "history_json"
 
         const val ACTION_START_WEB = "com.localrun.app.action.START_WEB"
         const val ACTION_RESTART_WEB = "com.localrun.app.action.RESTART_WEB"
@@ -858,9 +1398,14 @@ class RunnerForegroundService : Service() {
         const val ACTION_STOP_BOT = "com.localrun.app.action.STOP_BOT"
         const val ACTION_STOP_ALL = "com.localrun.app.action.STOP_ALL"
         const val ACTION_SET_WAKELOCK = "com.localrun.app.action.SET_WAKELOCK"
+        const val ACTION_SET_AUTO_RESTART = "com.localrun.app.action.SET_AUTO_RESTART"
 
         const val EXTRA_WEB_ROOT_DIR = "extra_web_root_dir"
         const val EXTRA_WEB_PORT = "extra_web_port"
+        const val EXTRA_PROJECT_ID = "extra_project_id"
+        const val EXTRA_PROJECT_NAME = "extra_project_name"
+        const val EXTRA_PROJECT_KIND = "extra_project_kind"
+        const val EXTRA_RUNTIME_KIND = "extra_runtime_kind"
         const val EXTRA_NODE_BINARY_PATH = "extra_node_binary_path"
         const val EXTRA_BOT_SCRIPT_PATH = "extra_bot_script_path"
         const val EXTRA_BOT_WORKING_DIR = "extra_bot_working_dir"
@@ -868,8 +1413,12 @@ class RunnerForegroundService : Service() {
         const val EXTRA_BOT_ARGS = "extra_bot_args"
         const val EXTRA_BOT_ENV = "extra_bot_env"
         const val EXTRA_ENABLE_WAKELOCK = "extra_enable_wakelock"
+        const val EXTRA_AUTO_RESTART = "extra_auto_restart"
+        const val EXTRA_IS_ONE_SHOT = "extra_is_one_shot"
 
         private val logIdCounter = AtomicLong(1L)
+        private val historyLock = Any()
+        private var historyLoaded = false
 
         private val _state = MutableStateFlow(RunnerState())
         val state: StateFlow<RunnerState> = _state.asStateFlow()
@@ -882,6 +1431,9 @@ class RunnerForegroundService : Service() {
 
         private val _logHistory = MutableStateFlow<List<LogEntry>>(emptyList())
         val logHistory: StateFlow<List<LogEntry>> = _logHistory.asStateFlow()
+
+        private val _hostingHistory = MutableStateFlow<List<HostingHistoryEntry>>(emptyList())
+        val hostingHistory: StateFlow<List<HostingHistoryEntry>> = _hostingHistory.asStateFlow()
 
         @Volatile
         var onLogListener: ((LogEntry) -> Unit)? = null
@@ -915,16 +1467,164 @@ class RunnerForegroundService : Service() {
             _state.update { current -> current.copy(lastError = null) }
         }
 
+        fun ensureHistoryLoaded(context: Context) {
+            synchronized(historyLock) {
+                if (historyLoaded) {
+                    return
+                }
+                historyLoaded = true
+                val prefs = context.getSharedPreferences(PREFS_HISTORY, Context.MODE_PRIVATE)
+                val raw = prefs.getString(KEY_HISTORY_JSON, null)
+                val loaded = mutableListOf<HostingHistoryEntry>()
+                if (!raw.isNullOrBlank()) {
+                    runCatching {
+                        val array = JSONArray(raw)
+                        for (i in 0 until array.length()) {
+                            val obj = array.getJSONObject(i)
+                            val kind = parseProjectKindSafe(obj.optString("project_kind", ProjectKind.STATIC_WEB.name))
+                            val status = runCatching {
+                                HostingStatus.valueOf(obj.optString("status", HostingStatus.STOPPED.name))
+                            }.getOrDefault(HostingStatus.STOPPED)
+                            loaded.add(
+                                HostingHistoryEntry(
+                                    id = obj.getString("id"),
+                                    projectId = obj.optString("project_id", ""),
+                                    projectName = obj.optString("project_name", "Proyek"),
+                                    projectKind = kind,
+                                    port = obj.optInt("port", 0),
+                                    startedAtMillis = obj.optLong("started_at", System.currentTimeMillis()),
+                                    stoppedAtMillis = if (obj.has("stopped_at") && !obj.isNull("stopped_at")) {
+                                        obj.optLong("stopped_at")
+                                    } else {
+                                        null
+                                    },
+                                    durationMillis = obj.optLong("duration_ms", 0L),
+                                    status = status
+                                )
+                            )
+                        }
+                    }
+                }
+                _hostingHistory.value = loaded
+            }
+        }
+
+        fun clearHostingHistory(context: Context) {
+            synchronized(historyLock) {
+                historyLoaded = true
+                val keepRunning = _hostingHistory.value.filter { it.status == HostingStatus.RUNNING }
+                _hostingHistory.value = keepRunning
+                persistHistoryLocked(context, keepRunning)
+            }
+        }
+
+        private fun closeDanglingRunningHistory(context: Context) {
+            synchronized(historyLock) {
+                val now = System.currentTimeMillis()
+                var changed = false
+                val updated = _hostingHistory.value.map { entry ->
+                    if (entry.status == HostingStatus.RUNNING) {
+                        changed = true
+                        entry.copy(
+                            stoppedAtMillis = now,
+                            durationMillis = (now - entry.startedAtMillis).coerceAtLeast(0L),
+                            status = HostingStatus.STOPPED
+                        )
+                    } else {
+                        entry
+                    }
+                }
+                if (changed) {
+                    _hostingHistory.value = updated
+                    persistHistoryLocked(context, updated)
+                }
+            }
+        }
+
+        private fun prependHistoryEntry(context: Context, entry: HostingHistoryEntry) {
+            synchronized(historyLock) {
+                val updated = (listOf(entry) + _hostingHistory.value).take(MAX_HOSTING_HISTORY)
+                _hostingHistory.value = updated
+                persistHistoryLocked(context, updated)
+            }
+        }
+
+        private fun finalizeHistoryEntry(context: Context, id: String, status: HostingStatus) {
+            synchronized(historyLock) {
+                val now = System.currentTimeMillis()
+                val updated = _hostingHistory.value.map { entry ->
+                    if (entry.id == id && entry.status == HostingStatus.RUNNING) {
+                        entry.copy(
+                            stoppedAtMillis = now,
+                            durationMillis = (now - entry.startedAtMillis).coerceAtLeast(0L),
+                            status = status
+                        )
+                    } else {
+                        entry
+                    }
+                }
+                _hostingHistory.value = updated
+                persistHistoryLocked(context, updated)
+            }
+        }
+
+        private fun persistHistoryLocked(context: Context, entries: List<HostingHistoryEntry>) {
+            val array = JSONArray()
+            for (item in entries) {
+                val obj = JSONObject().apply {
+                    put("id", item.id)
+                    put("project_id", item.projectId)
+                    put("project_name", item.projectName)
+                    put("project_kind", item.projectKind.name)
+                    put("port", item.port)
+                    put("started_at", item.startedAtMillis)
+                    if (item.stoppedAtMillis != null) {
+                        put("stopped_at", item.stoppedAtMillis)
+                    }
+                    put("duration_ms", item.durationMillis)
+                    put("status", item.status.name)
+                }
+                array.put(obj)
+            }
+            context.getSharedPreferences(PREFS_HISTORY, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_HISTORY_JSON, array.toString())
+                .apply()
+        }
+
+        private fun parseProjectKindSafe(raw: String): ProjectKind {
+            return when (raw) {
+                "NODE_BOT" -> ProjectKind.WA_BOT
+                else -> runCatching { ProjectKind.valueOf(raw) }.getOrDefault(ProjectKind.STATIC_WEB)
+            }
+        }
+
+        fun formatDurationCompact(totalSeconds: Long): String {
+            val clamped = totalSeconds.coerceAtLeast(0L)
+            val hours = clamped / 3600L
+            val minutes = (clamped % 3600L) / 60L
+            val seconds = clamped % 60L
+            return if (hours > 0L) {
+                String.format(Locale.US, "%dj %02dm %02dd", hours, minutes, seconds)
+            } else {
+                String.format(Locale.US, "%02d:%02d", minutes, seconds)
+            }
+        }
+
         fun startWebServer(
             context: Context,
             rootDir: String,
-            port: Int = 0,
+            port: Int = LocalProject.DEFAULT_WEB_PORT,
+            projectId: String = "",
+            projectName: String = "Website Statis",
             enableWakeLock: Boolean = false
         ) {
             val intent = Intent(context, RunnerForegroundService::class.java).apply {
                 action = ACTION_START_WEB
                 putExtra(EXTRA_WEB_ROOT_DIR, rootDir)
                 putExtra(EXTRA_WEB_PORT, port)
+                putExtra(EXTRA_PROJECT_ID, projectId)
+                putExtra(EXTRA_PROJECT_NAME, projectName)
                 putExtra(EXTRA_ENABLE_WAKELOCK, enableWakeLock)
             }
             ContextCompat.startForegroundService(context, intent)
@@ -933,13 +1633,17 @@ class RunnerForegroundService : Service() {
         fun restartWebServer(
             context: Context,
             rootDir: String,
-            port: Int = 0,
+            port: Int = LocalProject.DEFAULT_WEB_PORT,
+            projectId: String = "",
+            projectName: String = "Website Statis",
             enableWakeLock: Boolean = false
         ) {
             val intent = Intent(context, RunnerForegroundService::class.java).apply {
                 action = ACTION_RESTART_WEB
                 putExtra(EXTRA_WEB_ROOT_DIR, rootDir)
                 putExtra(EXTRA_WEB_PORT, port)
+                putExtra(EXTRA_PROJECT_ID, projectId)
+                putExtra(EXTRA_PROJECT_NAME, projectName)
                 putExtra(EXTRA_ENABLE_WAKELOCK, enableWakeLock)
             }
             ContextCompat.startForegroundService(context, intent)
@@ -952,15 +1656,21 @@ class RunnerForegroundService : Service() {
             context.startService(intent)
         }
 
-        fun startNodeBot(
+        fun startBotProcess(
             context: Context,
-            nodeBinaryPath: String,
+            binaryPath: String,
             scriptPath: String,
             workingDir: String? = null,
-            projectName: String = "Bot WhatsApp",
+            projectId: String = "",
+            projectName: String = "Bot",
+            projectKind: ProjectKind = ProjectKind.WA_BOT,
+            runtimeKind: RuntimeKind = RuntimeKind.NODE,
+            port: Int = LocalProject.DEFAULT_BOT_PORT,
             args: List<String> = emptyList(),
             envVars: Map<String, String> = emptyMap(),
-            enableWakeLock: Boolean = true
+            enableWakeLock: Boolean = true,
+            autoRestart: Boolean = false,
+            isOneShot: Boolean = false
         ) {
             val envBundle = Bundle().apply {
                 for ((key, value) in envVars) {
@@ -969,13 +1679,19 @@ class RunnerForegroundService : Service() {
             }
             val intent = Intent(context, RunnerForegroundService::class.java).apply {
                 action = ACTION_START_BOT
-                putExtra(EXTRA_NODE_BINARY_PATH, nodeBinaryPath)
+                putExtra(EXTRA_NODE_BINARY_PATH, binaryPath)
                 putExtra(EXTRA_BOT_SCRIPT_PATH, scriptPath)
                 putExtra(EXTRA_BOT_WORKING_DIR, workingDir)
+                putExtra(EXTRA_PROJECT_ID, projectId)
                 putExtra(EXTRA_BOT_PROJECT_NAME, projectName)
+                putExtra(EXTRA_PROJECT_KIND, projectKind.name)
+                putExtra(EXTRA_RUNTIME_KIND, runtimeKind.name)
+                putExtra(EXTRA_WEB_PORT, port)
                 putStringArrayListExtra(EXTRA_BOT_ARGS, ArrayList(args))
                 putExtra(EXTRA_BOT_ENV, envBundle)
                 putExtra(EXTRA_ENABLE_WAKELOCK, enableWakeLock)
+                putExtra(EXTRA_AUTO_RESTART, autoRestart)
+                putExtra(EXTRA_IS_ONE_SHOT, isOneShot)
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -991,6 +1707,14 @@ class RunnerForegroundService : Service() {
             val intent = Intent(context, RunnerForegroundService::class.java).apply {
                 action = ACTION_SET_WAKELOCK
                 putExtra(EXTRA_ENABLE_WAKELOCK, enabled)
+            }
+            context.startService(intent)
+        }
+
+        fun setAutoRestart(context: Context, enabled: Boolean) {
+            val intent = Intent(context, RunnerForegroundService::class.java).apply {
+                action = ACTION_SET_AUTO_RESTART
+                putExtra(EXTRA_AUTO_RESTART, enabled)
             }
             context.startService(intent)
         }

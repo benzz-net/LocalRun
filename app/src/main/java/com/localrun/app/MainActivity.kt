@@ -1,7 +1,11 @@
 package com.localrun.app
 
 import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -10,6 +14,9 @@ import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -17,12 +24,11 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
-import com.localrun.app.ui.LocalProject
+import com.localrun.app.ui.ConfigEditorState
 import com.localrun.app.ui.LocalRunTab
 import com.localrun.app.ui.LocalRunTheme
 import com.localrun.app.ui.MainScreen
 import com.localrun.app.ui.MainUiCallbacks
-import com.localrun.app.ui.ProjectKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -30,34 +36,49 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 /**
  * Activity utama LocalRun yang menghubungkan UI Jetpack Compose
- * dengan `RunnerForegroundService`, `RustBridge`, SAF file picker,
- * serta penyimpanan daftar proyek lokal.
+ * dengan `RunnerForegroundService`, `RustBridge`, SAF file pickers,
+ * editor config/.env, backup ZIP, export log, histori hosting,
+ * dan persistensi preferensi tema Dark/Light.
  */
 class MainActivity : ComponentActivity() {
 
     private var projects by mutableStateOf<List<LocalProject>>(emptyList())
     private var selectedProjectId by mutableStateOf<String?>(null)
     private var selectedTab by mutableStateOf(LocalRunTab.PROJECTS)
+    private var isDarkTheme by mutableStateOf(true)
     private var isImporting by mutableStateOf(false)
-    private var bannerMessage by mutableStateOf<String?>(null)
-    private var bannerIsError by mutableStateOf(false)
+    private var isExporting by mutableStateOf(false)
     private var notificationPermissionGranted by mutableStateOf(true)
     private var wakeLockPreference by mutableStateOf(false)
+    private var autoRestartPreference by mutableStateOf(false)
+
+    private var configEditorState by mutableStateOf<ConfigEditorState?>(null)
+    private var pendingExportProject by mutableStateOf<LocalProject?>(null)
+    private var pendingExportLogText by mutableStateOf<String?>(null)
+
+    private val snackbarHostState = SnackbarHostState()
+    private var lastSnackbarIsError by mutableStateOf(false)
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         notificationPermissionGranted = granted
         if (granted) {
-            showBanner("Izin notifikasi aktif. Tombol Stop akan muncul saat proses berjalan.", false)
+            showToast("Izin notifikasi aktif. Tombol Stop akan muncul saat proses berjalan.", false)
         } else {
-            showBanner(
-                "Izin notifikasi ditolak. Server tetap bisa berjalan, tetapi kontrol notifikasi tidak tampil.",
+            showToast(
+                "Izin notifikasi ditolak. Kontrol notifikasi status bar tidak tampil.",
                 true
             )
         }
@@ -79,51 +100,86 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private val botZipPicker = registerForActivityResult(
+    private val waBotZipPicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            importBotZip(uri)
+            importWaBotZip(uri)
+        }
+    }
+
+    private val telegramBotZipPicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            importTelegramBotZip(uri)
+        }
+    }
+
+    private val exportZipLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val project = pendingExportProject
+        pendingExportProject = null
+        if (uri != null && project != null) {
+            exportProjectAsZip(project, uri)
+        }
+    }
+
+    private val exportLogLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri ->
+        val content = pendingExportLogText
+        pendingExportLogText = null
+        if (uri != null && content != null) {
+            exportLogToUri(content, uri)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Cocokkan warna status bar dan navigation bar dengan palet dark matte
-        window.statusBarColor = android.graphics.Color.parseColor("#111210")
-        window.navigationBarColor = android.graphics.Color.parseColor("#1B1C19")
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
-        }
-
-        notificationPermissionGranted = hasNotificationPermission()
+        loadPreferences()
         loadProjectsFromStorage()
+        RunnerForegroundService.ensureHistoryLoaded(this)
+        notificationPermissionGranted = hasNotificationPermission()
+        applySystemBarAppearance(isDarkTheme)
         requestNotificationPermissionIfNeeded()
 
         val rustVersion = RustBridge.engineVersionSafe()
         val rustLoaded = RustBridge.isLibraryLoaded
 
         setContent {
-            LocalRunTheme {
+            SideEffect {
+                applySystemBarAppearance(isDarkTheme)
+            }
+
+            LocalRunTheme(darkTheme = isDarkTheme) {
                 val runnerState by RunnerForegroundService.state.collectAsState()
                 val logs by RunnerForegroundService.logHistory.collectAsState()
+                val history by RunnerForegroundService.hostingHistory.collectAsState()
                 val currentSelected = projects.firstOrNull { it.id == selectedProjectId }
                 val effectiveRunnerState = if (runnerState.webServerRunning || runnerState.botRunning) {
                     runnerState
                 } else {
-                    runnerState.copy(wakeLockEnabled = wakeLockPreference)
+                    runnerState.copy(
+                        wakeLockEnabled = wakeLockPreference,
+                        autoRestartEnabled = autoRestartPreference
+                    )
                 }
 
                 MainScreen(
                     projects = projects,
                     selectedProject = currentSelected,
+                    hostingHistory = history,
                     runnerState = effectiveRunnerState,
                     logs = logs,
+                    isDarkTheme = isDarkTheme,
                     isImporting = isImporting,
-                    bannerMessage = bannerMessage,
-                    bannerIsError = bannerIsError,
+                    isExporting = isExporting,
+                    configEditorState = configEditorState,
+                    snackbarHostState = snackbarHostState,
+                    lastSnackbarIsError = lastSnackbarIsError,
                     rustEngineVersion = rustVersion,
                     rustLibraryLoaded = rustLoaded,
                     notificationPermissionGranted = notificationPermissionGranted,
@@ -131,33 +187,18 @@ class MainActivity : ComponentActivity() {
                     selectedTab = selectedTab,
                     onTabChange = { selectedTab = it },
                     callbacks = MainUiCallbacks(
+                        onToggleTheme = ::toggleTheme,
                         onImportWebsiteZip = {
-                            websiteZipPicker.launch(
-                                arrayOf(
-                                    "application/zip",
-                                    "application/x-zip-compressed",
-                                    "application/octet-stream"
-                                )
-                            )
+                            websiteZipPicker.launch(ZIP_MIME_TYPES)
                         },
                         onImportJsFile = {
-                            jsFilePicker.launch(
-                                arrayOf(
-                                    "application/javascript",
-                                    "text/javascript",
-                                    "text/plain",
-                                    "application/octet-stream"
-                                )
-                            )
+                            jsFilePicker.launch(JS_MIME_TYPES)
                         },
-                        onImportBotZip = {
-                            botZipPicker.launch(
-                                arrayOf(
-                                    "application/zip",
-                                    "application/x-zip-compressed",
-                                    "application/octet-stream"
-                                )
-                            )
+                        onImportWaBotZip = {
+                            waBotZipPicker.launch(ZIP_MIME_TYPES)
+                        },
+                        onImportTelegramBotZip = {
+                            telegramBotZipPicker.launch(ZIP_MIME_TYPES)
                         },
                         onSelectProject = { project ->
                             selectedProjectId = project.id
@@ -170,12 +211,31 @@ class MainActivity : ComponentActivity() {
                             startProject(project)
                         },
                         onDeleteProject = ::deleteProject,
+                        onOpenConfigEditor = ::openConfigEditor,
+                        onSelectConfigFile = ::selectConfigFile,
+                        onConfigContentChange = { text ->
+                            configEditorState = configEditorState?.copy(content = text)
+                        },
+                        onSaveConfig = ::saveConfigFile,
+                        onDismissConfigEditor = { configEditorState = null },
+                        onUpdateProjectPort = ::updateProjectPort,
+                        onOpenInBrowser = ::openProjectInBrowser,
+                        onCopyProjectUrl = ::copyProjectUrl,
+                        onExportProjectZip = { project ->
+                            pendingExportProject = project
+                            val safeName = sanitizeFileName(project.name).ifBlank { "localrun-project" }
+                            exportZipLauncher.launch("$safeName-backup.zip")
+                        },
+                        onClearHistory = {
+                            RunnerForegroundService.clearHostingHistory(this)
+                            showToast("Histori hosting dibersihkan.", false)
+                        },
                         onStartActive = {
                             val active = projects.firstOrNull { it.id == selectedProjectId }
                             if (active != null) {
                                 startProject(active)
                             } else {
-                                showBanner("Pilih proyek terlebih dahulu.", true)
+                                showToast("Pilih proyek terlebih dahulu.", true)
                             }
                         },
                         onStopActive = {
@@ -187,28 +247,56 @@ class MainActivity : ComponentActivity() {
                             if (active != null) {
                                 restartProject(active)
                             } else {
-                                showBanner("Pilih proyek terlebih dahulu.", true)
+                                showToast("Pilih proyek terlebih dahulu.", true)
                             }
                         },
                         onToggleWakeLock = { enabled ->
                             wakeLockPreference = enabled
+                            saveBooleanPref(KEY_WAKELOCK, enabled)
                             val state = RunnerForegroundService.state.value
                             if (state.webServerRunning || state.botRunning) {
                                 RunnerForegroundService.setWakeLock(this, enabled)
                             } else {
-                                showBanner(
-                                    if (enabled) {
-                                        "WakeLock akan diaktifkan otomatis saat proses dijalankan."
-                                    } else {
-                                        "WakeLock dinonaktifkan untuk proses berikutnya."
-                                    },
+                                showToast(
+                                    if (enabled) "WakeLock aktif saat proses berikutnya berjalan."
+                                    else "WakeLock dinonaktifkan.",
                                     false
                                 )
                             }
                         },
+                        onToggleAutoRestart = { enabled ->
+                            autoRestartPreference = enabled
+                            saveBooleanPref(KEY_AUTO_RESTART, enabled)
+                            val state = RunnerForegroundService.state.value
+                            if (state.webServerRunning || state.botRunning || state.autoRestartCountdownSec != null) {
+                                RunnerForegroundService.setAutoRestart(this, enabled)
+                            }
+                            showToast(
+                                if (enabled) "Auto-Restart saat crash diaktifkan (jeda 4 detik)."
+                                else "Auto-Restart saat crash dinonaktifkan.",
+                                false
+                            )
+                        },
                         onRunNpmInstall = ::runNpmInstall,
-                        onClearLogs = { RunnerForegroundService.clearLogs() },
-                        onDismissBanner = { bannerMessage = null }
+                        onCopyLogs = { text ->
+                            if (text.isNotBlank()) {
+                                copyToClipboard("LocalRun Log", text)
+                                showToast("Log disalin ke clipboard.", false)
+                            }
+                        },
+                        onExportLogs = { text ->
+                            if (text.isBlank()) {
+                                showToast("Belum ada log untuk di-export.", true)
+                            } else {
+                                pendingExportLogText = text
+                                val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                                exportLogLauncher.launch("localrun-log-$stamp.txt")
+                            }
+                        },
+                        onClearLogs = {
+                            RunnerForegroundService.clearLogs()
+                            showToast("Live log dibersihkan.", false)
+                        }
                     )
                 )
             }
@@ -218,6 +306,21 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         notificationPermissionGranted = hasNotificationPermission()
+    }
+
+    private fun applySystemBarAppearance(dark: Boolean) {
+        window.statusBarColor = android.graphics.Color.parseColor(if (dark) "#111210" else "#F4F4F0")
+        window.navigationBarColor = android.graphics.Color.parseColor(if (dark) "#1B1C19" else "#FFFFFF")
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+
+    private fun toggleTheme() {
+        val next = !isDarkTheme
+        isDarkTheme = next
+        saveBooleanPref(KEY_DARK_THEME, next)
     }
 
     private fun hasNotificationPermission(): Boolean {
@@ -245,6 +348,7 @@ class MainActivity : ComponentActivity() {
 
     private fun startProject(project: LocalProject) {
         val enableWakeLock = wakeLockPreference
+        val enableAutoRestart = autoRestartPreference
         markProjectLastRun(project.id)
 
         when (project.kind) {
@@ -257,6 +361,8 @@ class MainActivity : ComponentActivity() {
                         context = this,
                         rootDir = canonicalRoot,
                         port = project.port,
+                        projectId = project.id,
+                        projectName = project.name,
                         enableWakeLock = enableWakeLock
                     )
                 } else {
@@ -264,34 +370,51 @@ class MainActivity : ComponentActivity() {
                         context = this,
                         rootDir = canonicalRoot,
                         port = project.port,
+                        projectId = project.id,
+                        projectName = project.name,
                         enableWakeLock = enableWakeLock
                     )
                 }
                 RunnerForegroundService.emitLog(
                     RunnerForegroundService.LogSource.SYSTEM,
-                    "Memulai web server untuk \"${project.name}\" -> root: $canonicalRoot (port ${project.port})"
+                    "Memulai web server \"${project.name}\" -> root: $canonicalRoot (port ${project.port})"
                 )
             }
 
-            ProjectKind.NODE_BOT -> {
-                val nodeBinary = locateNodeBinary()
-                if (nodeBinary == null) {
-                    val message = "Binary Node.js embedded belum ditemukan di perangkat. Letakkan libnode.so/node di nativeLibraryDir atau files/runtime/bin/node."
+            ProjectKind.JS_SCRIPT,
+            ProjectKind.WA_BOT,
+            ProjectKind.TELEGRAM_BOT -> {
+                val binary = when (project.runtime) {
+                    RuntimeKind.PYTHON -> locatePythonBinary()
+                    RuntimeKind.NODE, RuntimeKind.STATIC -> locateNodeBinary()
+                }
+                if (binary == null) {
+                    val runtimeHint = if (project.runtime == RuntimeKind.PYTHON) {
+                        "Binary Python ARM64 belum ditemukan (letakkan libpython.so/python3 di nativeLibraryDir atau files/runtime/bin/python3)."
+                    } else {
+                        "Binary Node.js ARM64 belum ditemukan (letakkan libnode.so/node di nativeLibraryDir atau files/runtime/bin/node)."
+                    }
                     RunnerForegroundService.emitLog(
                         RunnerForegroundService.LogSource.STDERR,
-                        message
+                        runtimeHint
                     )
-                    showBanner(message, true)
+                    showToast(runtimeHint, true)
                     return
                 }
 
-                RunnerForegroundService.startNodeBot(
+                RunnerForegroundService.startBotProcess(
                     context = this,
-                    nodeBinaryPath = nodeBinary.absolutePath,
+                    binaryPath = binary.absolutePath,
                     scriptPath = project.entryFile,
                     workingDir = project.rootDir,
+                    projectId = project.id,
                     projectName = project.name,
-                    enableWakeLock = enableWakeLock
+                    projectKind = project.kind,
+                    runtimeKind = project.runtime,
+                    port = project.port,
+                    enableWakeLock = enableWakeLock,
+                    autoRestart = enableAutoRestart,
+                    isOneShot = false
                 )
             }
         }
@@ -305,7 +428,9 @@ class MainActivity : ComponentActivity() {
 
         when (project.kind) {
             ProjectKind.STATIC_WEB -> RunnerForegroundService.stopWebServer(this)
-            ProjectKind.NODE_BOT -> RunnerForegroundService.stopNodeBot(this)
+            ProjectKind.JS_SCRIPT,
+            ProjectKind.WA_BOT,
+            ProjectKind.TELEGRAM_BOT -> RunnerForegroundService.stopNodeBot(this)
         }
     }
 
@@ -319,15 +444,19 @@ class MainActivity : ComponentActivity() {
                     context = this,
                     rootDir = canonicalRoot,
                     port = project.port,
+                    projectId = project.id,
+                    projectName = project.name,
                     enableWakeLock = wakeLockPreference
                 )
                 RunnerForegroundService.emitLog(
                     RunnerForegroundService.LogSource.SYSTEM,
-                    "Restart web server untuk \"${project.name}\" -> root: $canonicalRoot (port ${project.port})"
+                    "Restart web server \"${project.name}\" -> root: $canonicalRoot (port ${project.port})"
                 )
             }
 
-            ProjectKind.NODE_BOT -> {
+            ProjectKind.JS_SCRIPT,
+            ProjectKind.WA_BOT,
+            ProjectKind.TELEGRAM_BOT -> {
                 lifecycleScope.launch {
                     stopProject(project)
                     delay(500L)
@@ -337,19 +466,233 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun openProjectInBrowser(project: LocalProject) {
+        val url = "http://127.0.0.1:${project.port}"
+        val state = RunnerForegroundService.state.value
+        val alreadyRunningThis = state.webServerRunning &&
+            state.webServerPort == project.port &&
+            state.webRootDir != null
+
+        lifecycleScope.launch {
+            if (!alreadyRunningThis && project.kind.isWeb) {
+                startProject(project)
+                delay(400L)
+            }
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                startActivity(intent)
+            } catch (_: ActivityNotFoundException) {
+                showToast("Tidak ada browser tersedia untuk membuka $url", true)
+            }
+        }
+    }
+
+    private fun copyProjectUrl(project: LocalProject) {
+        val url = "http://127.0.0.1:${project.port}"
+        copyToClipboard("LocalRun URL", url)
+        showToast("URL disalin: $url", false)
+    }
+
+    private fun copyToClipboard(label: String, text: String) {
+        val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+    }
+
+    private fun updateProjectPort(project: LocalProject, newPort: Int) {
+        if (newPort !in 1024..65535) {
+            showToast("Port harus antara 1024 dan 65535.", true)
+            return
+        }
+        val updated = projects.map { item ->
+            if (item.id == project.id) item.copy(port = newPort) else item
+        }
+        projects = updated
+        saveProjectsToStorage(updated)
+
+        val state = RunnerForegroundService.state.value
+        val isRunningWeb = project.kind.isWeb &&
+            state.webServerRunning &&
+            state.webRootDir != null &&
+            runCatching { File(state.webRootDir).canonicalPath == File(project.rootDir).canonicalPath }
+                .getOrDefault(false)
+
+        if (isRunningWeb) {
+            val updatedProject = project.copy(port = newPort)
+            restartProject(updatedProject)
+            showToast("Port diubah ke $newPort & server di-restart.", false)
+        } else {
+            showToast("Port \"${project.name}\" disimpan: $newPort.", false)
+        }
+    }
+
+    private fun openConfigEditor(project: LocalProject) {
+        lifecycleScope.launch {
+            val (options, selected, content) = withContext(Dispatchers.IO) {
+                val root = File(project.rootDir)
+                val candidates = listOf(".env", "config.js", "setting.js", "settings.js", "config.json", "config.py")
+                val found = candidates.mapNotNull { name ->
+                    val file = File(root, name)
+                    if (file.isFile) {
+                        ConfigFileOption(fileName = name, absolutePath = file.absolutePath, exists = true)
+                    } else {
+                        null
+                    }
+                }.toMutableList()
+
+                if (found.none { it.fileName == ".env" }) {
+                    val envFile = File(root, ".env")
+                    found.add(
+                        0,
+                        ConfigFileOption(
+                            fileName = ".env",
+                            absolutePath = envFile.absolutePath,
+                            exists = false
+                        )
+                    )
+                }
+
+                val defaultOption = found.first()
+                val text = if (defaultOption.exists) {
+                    runCatching { File(defaultOption.absolutePath).readText(Charsets.UTF_8) }.getOrDefault("")
+                } else {
+                    ""
+                }
+                Triple(found, defaultOption, text)
+            }
+
+            configEditorState = ConfigEditorState(
+                project = project,
+                options = options,
+                selectedOption = selected,
+                content = content,
+                isLoading = false
+            )
+        }
+    }
+
+    private fun selectConfigFile(option: ConfigFileOption) {
+        val current = configEditorState ?: return
+        configEditorState = current.copy(selectedOption = option, isLoading = true)
+
+        lifecycleScope.launch {
+            val text = withContext(Dispatchers.IO) {
+                if (option.exists) {
+                    runCatching { File(option.absolutePath).readText(Charsets.UTF_8) }.getOrDefault("")
+                } else {
+                    ""
+                }
+            }
+            configEditorState = configEditorState?.copy(
+                selectedOption = option,
+                content = text,
+                isLoading = false
+            )
+        }
+    }
+
+    private fun saveConfigFile() {
+        val current = configEditorState ?: return
+        lifecycleScope.launch {
+            val saveResult = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rootCanonical = File(current.project.rootDir).canonicalFile
+                    val targetFile = File(current.selectedOption.absolutePath).canonicalFile
+                    val rootPrefix = rootCanonical.path + File.separator
+                    if (!targetFile.path.startsWith(rootPrefix) && targetFile != rootCanonical) {
+                        throw SecurityException("Path file config berada di luar folder proyek.")
+                    }
+                    targetFile.parentFile?.mkdirs()
+                    targetFile.writeText(current.content, Charsets.UTF_8)
+                    targetFile.name
+                }
+            }
+            saveResult.onSuccess { fileName ->
+                configEditorState = null
+                showToast("$fileName disimpan. Restart proyek untuk menerapkan perubahan.", false)
+                RunnerForegroundService.emitLog(
+                    RunnerForegroundService.LogSource.SYSTEM,
+                    "Config \"$fileName\" pada \"${current.project.name}\" berhasil disimpan."
+                )
+            }.onFailure { err ->
+                showToast("Gagal menyimpan config: ${err.message}", true)
+            }
+        }
+    }
+
+    private fun exportProjectAsZip(project: LocalProject, targetUri: Uri) {
+        if (isExporting) return
+        isExporting = true
+
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val sourceDir = File(project.rootDir).canonicalFile
+                    if (!sourceDir.isDirectory) {
+                        throw IllegalStateException("Folder proyek tidak ditemukan.")
+                    }
+                    var fileCount = 0
+                    contentResolver.openOutputStream(targetUri)?.use { out ->
+                        ZipOutputStream(out).use { zos ->
+                            sourceDir.walkTopDown()
+                                .onEnter { dir -> dir.name != ".git" && dir.name != "__MACOSX" }
+                                .filter { it.isFile }
+                                .forEach { file ->
+                                    val relPath = file.relativeTo(sourceDir).path.replace('\\', '/')
+                                    if (relPath.isNotBlank()) {
+                                        val entry = ZipEntry(relPath)
+                                        zos.putNextEntry(entry)
+                                        FileInputStream(file).use { input ->
+                                            input.copyTo(zos)
+                                        }
+                                        zos.closeEntry()
+                                        fileCount++
+                                    }
+                                }
+                        }
+                    } ?: throw IllegalStateException("Tidak dapat membuka tujuan penyimpanan backup ZIP.")
+                    fileCount
+                }
+            }
+
+            isExporting = false
+            result.onSuccess { count ->
+                showToast("Backup ZIP selesai ($count file di-export).", false)
+            }.onFailure { err ->
+                showToast("Gagal export ZIP: ${err.message}", true)
+            }
+        }
+    }
+
+    private fun exportLogToUri(text: String, targetUri: Uri) {
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    contentResolver.openOutputStream(targetUri)?.use { out ->
+                        out.write(text.toByteArray(Charsets.UTF_8))
+                        out.flush()
+                    } ?: throw IllegalStateException("Tidak dapat menulis file log.")
+                }
+            }
+            result.onSuccess {
+                showToast("Log berhasil di-export ke .txt.", false)
+            }.onFailure { err ->
+                showToast("Gagal export log: ${err.message}", true)
+            }
+        }
+    }
+
     private fun runNpmInstall(rawCommand: String) {
         val active = projects.firstOrNull { it.id == selectedProjectId }
         if (active == null) {
-            showBanner("Pilih proyek bot Node.js terlebih dahulu.", true)
+            showToast("Pilih proyek Node.js terlebih dahulu.", true)
             return
         }
 
-        val cleaned = rawCommand.trim()
-        val args = parseNpmInstallArgs(cleaned)
+        val args = parseNpmInstallArgs(rawCommand.trim())
         if (args == null) {
-            val msg = "Perintah tidak dikenali. Gunakan format seperti: npm install atau npm install @whiskeysockets/baileys"
+            val msg = "Format perintah: npm install atau npm install <nama-paket>"
             RunnerForegroundService.emitLog(RunnerForegroundService.LogSource.STDERR, msg)
-            showBanner(msg, true)
+            showToast(msg, true)
             return
         }
 
@@ -358,7 +701,7 @@ class MainActivity : ComponentActivity() {
         if (nodeBinary == null || npmCli == null) {
             val msg = "Runtime npm embedded belum tersedia (butuh node & npm-cli.js di files/runtime/lib/node_modules/npm/bin/)."
             RunnerForegroundService.emitLog(RunnerForegroundService.LogSource.STDERR, msg)
-            showBanner(msg, true)
+            showToast(msg, true)
             return
         }
 
@@ -367,34 +710,32 @@ class MainActivity : ComponentActivity() {
             "Menjalankan: npm ${args.joinToString(" ")} di \"${active.name}\""
         )
 
-        RunnerForegroundService.startNodeBot(
+        RunnerForegroundService.startBotProcess(
             context = this,
-            nodeBinaryPath = nodeBinary.absolutePath,
+            binaryPath = nodeBinary.absolutePath,
             scriptPath = npmCli.absolutePath,
             workingDir = active.rootDir,
+            projectId = active.id,
             projectName = "npm install (${active.name})",
+            projectKind = active.kind,
+            runtimeKind = RuntimeKind.NODE,
+            port = active.port,
             args = args,
-            enableWakeLock = true
+            enableWakeLock = true,
+            autoRestart = false,
+            isOneShot = true
         )
     }
 
     private fun parseNpmInstallArgs(command: String): List<String>? {
-        if (command.isBlank()) {
-            return null
-        }
+        if (command.isBlank()) return null
         val tokens = command.split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (tokens.isEmpty()) {
-            return null
-        }
+        if (tokens.isEmpty()) return null
 
         return when {
             tokens[0].equals("npm", ignoreCase = true) && tokens.size >= 2 -> {
                 val sub = tokens[1].lowercase()
-                if (sub == "install" || sub == "i") {
-                    listOf("install") + tokens.drop(2)
-                } else {
-                    null
-                }
+                if (sub == "install" || sub == "i") listOf("install") + tokens.drop(2) else null
             }
 
             tokens[0].equals("install", ignoreCase = true) ||
@@ -411,6 +752,17 @@ class MainActivity : ComponentActivity() {
             File(applicationInfo.nativeLibraryDir, "libnode.so"),
             File(applicationInfo.nativeLibraryDir, "node"),
             File(filesDir, "runtime/bin/node")
+        )
+        return candidates.firstOrNull { it.isFile }
+    }
+
+    private fun locatePythonBinary(): File? {
+        val candidates = listOf(
+            File(applicationInfo.nativeLibraryDir, "libpython3.so"),
+            File(applicationInfo.nativeLibraryDir, "libpython.so"),
+            File(applicationInfo.nativeLibraryDir, "python3"),
+            File(filesDir, "runtime/bin/python3"),
+            File(filesDir, "runtime/bin/python")
         )
         return candidates.firstOrNull { it.isFile }
     }
@@ -459,6 +811,7 @@ class MainActivity : ComponentActivity() {
                             id = projectId,
                             name = projectName,
                             kind = ProjectKind.STATIC_WEB,
+                            runtime = RuntimeKind.STATIC,
                             rootDir = resolvedRoot.absolutePath,
                             entryFile = indexFile.absolutePath,
                             port = allocatePortForNewProject(),
@@ -473,9 +826,9 @@ class MainActivity : ComponentActivity() {
             isImporting = false
             result.onSuccess { project ->
                 addAndSelectProject(project)
-                showBanner("Website \"${project.name}\" berhasil diekstrak.", false)
+                showToast("Website \"${project.name}\" siap di port ${project.port}.", false)
             }.onFailure { err ->
-                showBanner(err.message ?: "Gagal mengimpor ZIP website.", true)
+                showToast(err.message ?: "Gagal mengimpor ZIP website.", true)
             }
         }
     }
@@ -516,10 +869,11 @@ class MainActivity : ComponentActivity() {
                     LocalProject(
                         id = projectId,
                         name = projectName,
-                        kind = ProjectKind.NODE_BOT,
+                        kind = ProjectKind.JS_SCRIPT,
+                        runtime = RuntimeKind.NODE,
                         rootDir = destDir.absolutePath,
                         entryFile = targetFile.absolutePath,
-                        port = 3000,
+                        port = allocatePortForBot(),
                         sourceLabel = displayName
                     )
                 }
@@ -528,14 +882,14 @@ class MainActivity : ComponentActivity() {
             isImporting = false
             result.onSuccess { project ->
                 addAndSelectProject(project)
-                showBanner("Script \"${project.name}\" siap dijalankan.", false)
+                showToast("Script \"${project.name}\" siap dijalankan.", false)
             }.onFailure { err ->
-                showBanner(err.message ?: "Gagal mengimpor file JavaScript.", true)
+                showToast(err.message ?: "Gagal mengimpor file JavaScript.", true)
             }
         }
     }
 
-    private fun importBotZip(uri: Uri) {
+    private fun importWaBotZip(uri: Uri) {
         if (isImporting) return
         isImporting = true
 
@@ -544,7 +898,7 @@ class MainActivity : ComponentActivity() {
                 runCatching {
                     val displayName = resolveDisplayName(uri) ?: "bot-wa.zip"
                     val projectId = UUID.randomUUID().toString()
-                    val tempZip = copyUriToTempFile(uri, "bot_$projectId.zip")
+                    val tempZip = copyUriToTempFile(uri, "wa_$projectId.zip")
                     val destDir = File(projectsRootDir(), projectId)
 
                     try {
@@ -557,10 +911,10 @@ class MainActivity : ComponentActivity() {
                             throw IllegalStateException(extract.message)
                         }
 
-                        val botRoot = detectBotRootDir(destDir)
-                        val entryFile = detectBotEntryFile(botRoot)
+                        val botRoot = detectProjectRootDir(destDir, preferPython = false)
+                        val entryFile = detectNodeEntryFile(botRoot)
                             ?: throw IllegalStateException(
-                                "File entry (.js) tidak ditemukan di dalam ZIP bot."
+                                "File entry (.js) tidak ditemukan di dalam ZIP bot WhatsApp."
                             )
 
                         val projectName = displayName.removeSuffix(".zip").ifBlank { "Bot WhatsApp" }
@@ -568,10 +922,11 @@ class MainActivity : ComponentActivity() {
                         LocalProject(
                             id = projectId,
                             name = projectName,
-                            kind = ProjectKind.NODE_BOT,
-                            rootDir = botRoot.absolutePath,
-                            entryFile = entryFile.absolutePath,
-                            port = 3000,
+                            kind = ProjectKind.WA_BOT,
+                            runtime = RuntimeKind.NODE,
+                            rootDir = botRoot.canonicalPath,
+                            entryFile = entryFile.canonicalPath,
+                            port = allocatePortForBot(),
                             sourceLabel = displayName
                         )
                     } finally {
@@ -583,11 +938,131 @@ class MainActivity : ComponentActivity() {
             isImporting = false
             result.onSuccess { project ->
                 addAndSelectProject(project)
-                showBanner("Bot \"${project.name}\" berhasil diekstrak.", false)
+                showToast("Bot WA \"${project.name}\" berhasil diekstrak.", false)
             }.onFailure { err ->
-                showBanner(err.message ?: "Gagal mengimpor ZIP bot WhatsApp.", true)
+                showToast(err.message ?: "Gagal mengimpor ZIP bot WhatsApp.", true)
             }
         }
+    }
+
+    private fun importTelegramBotZip(uri: Uri) {
+        if (isImporting) return
+        isImporting = true
+
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val displayName = resolveDisplayName(uri) ?: "bot-telegram.zip"
+                    val projectId = UUID.randomUUID().toString()
+                    val tempZip = copyUriToTempFile(uri, "tg_$projectId.zip")
+                    val destDir = File(projectsRootDir(), projectId)
+
+                    try {
+                        val extract = RustBridge.extractZipResult(
+                            zipPath = tempZip.absolutePath,
+                            destDir = destDir.absolutePath
+                        )
+                        if (!extract.ok) {
+                            destDir.deleteRecursively()
+                            throw IllegalStateException(extract.message)
+                        }
+
+                        val botRoot = detectProjectRootDir(destDir, preferPython = true)
+                        val (runtime, entryFile) = detectTelegramEntry(botRoot)
+                            ?: throw IllegalStateException(
+                                "Entry point bot Telegram (.js / .py) tidak ditemukan di dalam ZIP."
+                            )
+
+                        val projectName = displayName.removeSuffix(".zip").ifBlank { "Bot Telegram" }
+
+                        RunnerForegroundService.emitLog(
+                            RunnerForegroundService.LogSource.SYSTEM,
+                            "Bot Telegram terdeteksi: runtime=${runtime.label}, entry=${entryFile.name}"
+                        )
+
+                        LocalProject(
+                            id = projectId,
+                            name = projectName,
+                            kind = ProjectKind.TELEGRAM_BOT,
+                            runtime = runtime,
+                            rootDir = botRoot.canonicalPath,
+                            entryFile = entryFile.canonicalPath,
+                            port = allocatePortForBot(),
+                            sourceLabel = displayName
+                        )
+                    } finally {
+                        tempZip.delete()
+                    }
+                }
+            }
+
+            isImporting = false
+            result.onSuccess { project ->
+                addAndSelectProject(project)
+                showToast("Bot Telegram \"${project.name}\" (${project.runtime.label}) siap.", false)
+            }.onFailure { err ->
+                showToast(err.message ?: "Gagal mengimpor ZIP bot Telegram.", true)
+            }
+        }
+    }
+
+    private fun detectTelegramEntry(botRoot: File): Pair<RuntimeKind, File>? {
+        val packageJson = File(botRoot, "package.json")
+        val requirementsTxt = File(botRoot, "requirements.txt")
+        val pyprojectToml = File(botRoot, "pyproject.toml")
+
+        val hasNodeTelegramHints = if (packageJson.isFile) {
+            runCatching {
+                val lower = packageJson.readText().lowercase()
+                lower.contains("telegraf") ||
+                    lower.contains("node-telegram-bot-api") ||
+                    lower.contains("grammy") ||
+                    lower.contains("gramio")
+            }.getOrDefault(false)
+        } else {
+            false
+        }
+
+        val hasPythonTelegramHints = listOf(requirementsTxt, pyprojectToml)
+            .filter { it.isFile }
+            .any { file ->
+                runCatching {
+                    val lower = file.readText().lowercase()
+                    lower.contains("python-telegram-bot") ||
+                        lower.contains("aiogram") ||
+                        lower.contains("pyrogram") ||
+                        lower.contains("telebot") ||
+                        lower.contains("pytelegrambotapi") ||
+                        lower.contains("telethon")
+                }.getOrDefault(false)
+            }
+
+        if (hasNodeTelegramHints) {
+            detectNodeEntryFile(botRoot)?.let { return RuntimeKind.NODE to it }
+        }
+        if (hasPythonTelegramHints) {
+            detectPythonEntryFile(botRoot)?.let { return RuntimeKind.PYTHON to it }
+        }
+
+        // Fallback: cek package.json dulu, lalu Python, lalu Node
+        if (packageJson.isFile) {
+            detectNodeEntryFile(botRoot)?.let { return RuntimeKind.NODE to it }
+        }
+        detectPythonEntryFile(botRoot)?.let { return RuntimeKind.PYTHON to it }
+        detectNodeEntryFile(botRoot)?.let { return RuntimeKind.NODE to it }
+        return null
+    }
+
+    private fun detectPythonEntryFile(botRoot: File): File? {
+        val commonNames = listOf("bot.py", "main.py", "app.py", "run.py", "index.py")
+        for (name in commonNames) {
+            val candidate = File(botRoot, name)
+            if (candidate.isFile) return candidate
+        }
+        return botRoot.walkTopDown()
+            .maxDepth(2)
+            .onEnter { dir -> dir.name != "__pycache__" && dir.name != "venv" && !dir.name.startsWith('.') }
+            .firstOrNull { file -> file.isFile && file.extension.equals("py", ignoreCase = true) }
     }
 
     private fun copyUriToTempFile(uri: Uri, tempName: String): File {
@@ -618,7 +1093,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun sanitizeFileName(raw: String): String {
-        return raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "index.js" }
+        return raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "localrun" }
     }
 
     private fun findDefaultHtmlFile(dir: File): File? {
@@ -635,22 +1110,29 @@ class MainActivity : ComponentActivity() {
             .minByOrNull { it.name.lowercase() }
     }
 
-    private fun detectBotRootDir(extractedDir: File): File {
-        if (File(extractedDir, "package.json").isFile ||
-            File(extractedDir, "index.js").isFile
-        ) {
-            return extractedDir
+    private fun detectProjectRootDir(extractedDir: File, preferPython: Boolean): File {
+        fun looksLikeRoot(dir: File): Boolean {
+            if (File(dir, "package.json").isFile || File(dir, "index.js").isFile) return true
+            if (preferPython && (
+                    File(dir, "requirements.txt").isFile ||
+                        File(dir, "bot.py").isFile ||
+                        File(dir, "main.py").isFile
+                    )
+            ) {
+                return true
+            }
+            return false
         }
+
+        if (looksLikeRoot(extractedDir)) return extractedDir
         val childDirs = extractedDir.listFiles()
             ?.filter { it.isDirectory && !it.name.startsWith('.') && it.name != "__MACOSX" }
             ?: emptyList()
-        if (childDirs.size == 1) {
-            return childDirs.first()
-        }
-        return childDirs.firstOrNull { File(it, "package.json").isFile } ?: extractedDir
+        if (childDirs.size == 1) return childDirs.first()
+        return childDirs.firstOrNull { looksLikeRoot(it) } ?: extractedDir
     }
 
-    private fun detectBotEntryFile(botRoot: File): File? {
+    private fun detectNodeEntryFile(botRoot: File): File? {
         val packageJson = File(botRoot, "package.json")
         if (packageJson.isFile) {
             runCatching {
@@ -689,8 +1171,20 @@ class MainActivity : ComponentActivity() {
             .filter { it.kind == ProjectKind.STATIC_WEB }
             .map { it.port }
             .toSet()
-        var candidate = 8080
-        while (candidate in usedPorts && candidate < 8200) {
+        var candidate = LocalProject.DEFAULT_WEB_PORT
+        while (candidate in usedPorts && candidate < 8999) {
+            candidate++
+        }
+        return candidate
+    }
+
+    private fun allocatePortForBot(): Int {
+        val usedPorts = projects
+            .filter { it.kind.isBotOrScript }
+            .map { it.port }
+            .toSet()
+        var candidate = LocalProject.DEFAULT_BOT_PORT
+        while (candidate in usedPorts && candidate < 3999) {
             candidate++
         }
         return candidate
@@ -721,12 +1215,16 @@ class MainActivity : ComponentActivity() {
         val state = RunnerForegroundService.state.value
         if (project.kind == ProjectKind.STATIC_WEB &&
             state.webServerRunning &&
-            state.webRootDir == project.rootDir
+            state.webRootDir != null &&
+            runCatching { File(state.webRootDir).canonicalPath == File(project.rootDir).canonicalPath }
+                .getOrDefault(false)
         ) {
             RunnerForegroundService.stopWebServer(this)
-        } else if (project.kind == ProjectKind.NODE_BOT &&
+        } else if (project.kind.isBotOrScript &&
             state.botRunning &&
-            state.botScriptPath == project.entryFile
+            state.botScriptPath != null &&
+            runCatching { File(state.botScriptPath).canonicalPath == File(project.entryFile).canonicalPath }
+                .getOrDefault(false)
         ) {
             RunnerForegroundService.stopNodeBot(this)
         }
@@ -752,7 +1250,21 @@ class MainActivity : ComponentActivity() {
             saveSelectedProjectId(selectedProjectId)
         }
         saveProjectsToStorage(updated)
-        showBanner("Proyek \"${project.name}\" dihapus.", false)
+        showToast("Proyek \"${project.name}\" dihapus.", false)
+    }
+
+    private fun loadPreferences() {
+        val prefs = getSharedPreferences(PREFS_APP, Context.MODE_PRIVATE)
+        isDarkTheme = prefs.getBoolean(KEY_DARK_THEME, true)
+        wakeLockPreference = prefs.getBoolean(KEY_WAKELOCK, false)
+        autoRestartPreference = prefs.getBoolean(KEY_AUTO_RESTART, false)
+    }
+
+    private fun saveBooleanPref(key: String, value: Boolean) {
+        getSharedPreferences(PREFS_APP, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(key, value)
+            .apply()
     }
 
     private fun loadProjectsFromStorage() {
@@ -765,28 +1277,58 @@ class MainActivity : ComponentActivity() {
                 val array = JSONArray(raw)
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
-                    val kind = runCatching {
-                        ProjectKind.valueOf(obj.optString("kind", ProjectKind.STATIC_WEB.name))
-                    }.getOrDefault(ProjectKind.STATIC_WEB)
+                    val sourceLabel = obj.optString("source_label", "")
+                    val rawKind = obj.optString("kind", ProjectKind.STATIC_WEB.name)
+                    // Migrasi aman data lama bertipe NODE_BOT
+                    val kind = when (rawKind) {
+                        "NODE_BOT" -> if (
+                            sourceLabel.endsWith(".js", ignoreCase = true) ||
+                            sourceLabel.endsWith(".mjs", ignoreCase = true) ||
+                            sourceLabel.endsWith(".cjs", ignoreCase = true)
+                        ) {
+                            ProjectKind.JS_SCRIPT
+                        } else {
+                            ProjectKind.WA_BOT
+                        }
+
+                        else -> runCatching { ProjectKind.valueOf(rawKind) }
+                            .getOrDefault(ProjectKind.STATIC_WEB)
+                    }
+                    val runtime = runCatching {
+                        RuntimeKind.valueOf(
+                            obj.optString(
+                                "runtime",
+                                if (kind == ProjectKind.STATIC_WEB) RuntimeKind.STATIC.name else RuntimeKind.NODE.name
+                            )
+                        )
+                    }.getOrDefault(
+                        if (kind == ProjectKind.STATIC_WEB) RuntimeKind.STATIC else RuntimeKind.NODE
+                    )
                     val rootDir = obj.optString("root_dir", "")
                     if (rootDir.isBlank() || !File(rootDir).exists()) {
                         continue
+                    }
+                    val defaultPort = if (kind == ProjectKind.STATIC_WEB) {
+                        LocalProject.DEFAULT_WEB_PORT
+                    } else {
+                        LocalProject.DEFAULT_BOT_PORT
                     }
                     loaded.add(
                         LocalProject(
                             id = obj.getString("id"),
                             name = obj.optString("name", "Proyek Lokal"),
                             kind = kind,
+                            runtime = runtime,
                             rootDir = rootDir,
                             entryFile = obj.optString("entry_file", rootDir),
-                            port = obj.optInt("port", 8080),
+                            port = obj.optInt("port", defaultPort),
                             createdAtMillis = obj.optLong("created_at", System.currentTimeMillis()),
                             lastRunAtMillis = if (obj.has("last_run_at") && !obj.isNull("last_run_at")) {
                                 obj.optLong("last_run_at")
                             } else {
                                 null
                             },
-                            sourceLabel = obj.optString("source_label", "")
+                            sourceLabel = sourceLabel
                         )
                     )
                 }
@@ -809,6 +1351,7 @@ class MainActivity : ComponentActivity() {
                 put("id", item.id)
                 put("name", item.name)
                 put("kind", item.kind.name)
+                put("runtime", item.runtime.name)
                 put("root_dir", item.rootDir)
                 put("entry_file", item.entryFile)
                 put("port", item.port)
@@ -833,14 +1376,37 @@ class MainActivity : ComponentActivity() {
             .apply()
     }
 
-    private fun showBanner(message: String, isError: Boolean) {
-        bannerMessage = message
-        bannerIsError = isError
+    private fun showToast(message: String, isError: Boolean) {
+        lastSnackbarIsError = isError
+        lifecycleScope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(
+                message = message,
+                duration = if (isError) SnackbarDuration.Long else SnackbarDuration.Short
+            )
+        }
     }
 
     companion object {
         private const val PREFS_NAME = "localrun_projects"
         private const val KEY_PROJECTS_JSON = "projects_json"
         private const val KEY_SELECTED_PROJECT_ID = "selected_project_id"
+
+        private const val PREFS_APP = "localrun_app_prefs"
+        private const val KEY_DARK_THEME = "dark_theme_enabled"
+        private const val KEY_WAKELOCK = "wakelock_enabled"
+        private const val KEY_AUTO_RESTART = "auto_restart_enabled"
+
+        private val ZIP_MIME_TYPES = arrayOf(
+            "application/zip",
+            "application/x-zip-compressed",
+            "application/octet-stream"
+        )
+        private val JS_MIME_TYPES = arrayOf(
+            "application/javascript",
+            "text/javascript",
+            "text/plain",
+            "application/octet-stream"
+        )
     }
 }
