@@ -57,7 +57,7 @@ jobs:
           workspaces: rust-core
 
       - name: Install cargo-ndk
-        uses: taiki-e/install-action@cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       - name: Compile rust-core (.so) via cargo-ndk
         env:
