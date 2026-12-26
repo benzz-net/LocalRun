@@ -102,10 +102,13 @@ import com.localrun.app.ConfigFileOption
 import com.localrun.app.HostingHistoryEntry
 import com.localrun.app.HostingStatus
 import com.localrun.app.LocalProject
+import com.localrun.app.NpmProjectSummary
+import com.localrun.app.ProjectFileItem
 import com.localrun.app.ProjectKind
 import com.localrun.app.RunnerForegroundService
 import com.localrun.app.RuntimeKind
 import com.localrun.app.RustBridge
+import com.localrun.app.StarterTemplate
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
