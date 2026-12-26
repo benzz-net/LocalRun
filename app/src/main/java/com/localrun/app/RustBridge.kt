@@ -69,8 +69,8 @@ object RustBridge {
     /** Ekstraksi file ZIP secara aman (anti Zip Slip & anti Zip Bomb). Mengembalikan JSON. */
     external fun extractZip(zipPath: String, destDir: String): String
 
-    /** Menjalankan local HTTP static server di `127.0.0.1:<port>`. Port `0` memilih port kosong. */
-    external fun startWebServer(rootDir: String, port: Int): String
+    /** Menjalankan local HTTP static server di `127.0.0.1:<port>` atau `0.0.0.0:<port>` jika `bindAll = true`. */
+    external fun startWebServer(rootDir: String, port: Int, bindAll: Boolean): String
 
     /** Menghentikan local HTTP static server yang sedang aktif. Mengembalikan JSON. */
     external fun stopWebServer(): String
@@ -136,7 +136,7 @@ object RustBridge {
         }
     }
 
-    fun startWebServerResult(rootDir: String, port: Int = 0): ServerResult {
+    fun startWebServerResult(rootDir: String, port: Int = 0, bindAll: Boolean = false): ServerResult {
         if (!isLibraryLoaded) {
             return ServerResult(
                 ok = false,
@@ -149,7 +149,7 @@ object RustBridge {
         }
 
         return try {
-            val raw = startWebServer(rootDir, port)
+            val raw = startWebServer(rootDir, port, bindAll)
             parseServerJson(raw)
         } catch (error: Throwable) {
             ServerResult(

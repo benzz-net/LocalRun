@@ -143,12 +143,23 @@ data class ConfigEditorState(
     val isLoading: Boolean = false
 )
 
+data class FileManagerState(
+    val project: LocalProject,
+    val currentDir: String,
+    val items: List<ProjectFileItem>,
+    val editingFile: ProjectFileItem? = null,
+    val editingContent: String = "",
+    val isLoading: Boolean = false,
+    val hasWaSessionDir: Boolean = false
+)
+
 data class MainUiCallbacks(
     val onToggleTheme: () -> Unit,
     val onImportWebsiteZip: () -> Unit,
     val onImportJsFile: () -> Unit,
     val onImportWaBotZip: () -> Unit,
     val onImportTelegramBotZip: () -> Unit,
+    val onCreateFromTemplate: (StarterTemplate) -> Unit,
     val onSelectProject: (LocalProject) -> Unit,
     val onOpenAndRunProject: (LocalProject) -> Unit,
     val onDeleteProject: (LocalProject) -> Unit,
@@ -157,9 +168,21 @@ data class MainUiCallbacks(
     val onConfigContentChange: (String) -> Unit,
     val onSaveConfig: () -> Unit,
     val onDismissConfigEditor: () -> Unit,
+    val onOpenFileManager: (LocalProject) -> Unit,
+    val onNavigateFileManagerDir: (String) -> Unit,
+    val onOpenFileInManager: (ProjectFileItem) -> Unit,
+    val onFileManagerContentChange: (String) -> Unit,
+    val onSaveFileInManager: () -> Unit,
+    val onCloseFileInManager: () -> Unit,
+    val onDeleteFileInManager: (ProjectFileItem) -> Unit,
+    val onResetWaSession: (LocalProject) -> Unit,
+    val onSetEntryPoint: (LocalProject, ProjectFileItem) -> Unit,
+    val onDismissFileManager: () -> Unit,
     val onUpdateProjectPort: (LocalProject, Int) -> Unit,
     val onOpenInBrowser: (LocalProject) -> Unit,
     val onCopyProjectUrl: (LocalProject) -> Unit,
+    val onCopyLanUrl: (Int) -> Unit,
+    val onCopyPairingCode: (String) -> Unit,
     val onExportProjectZip: (LocalProject) -> Unit,
     val onClearHistory: () -> Unit,
     val onStartActive: () -> Unit,
@@ -167,8 +190,12 @@ data class MainUiCallbacks(
     val onRestartActive: () -> Unit,
     val onToggleWakeLock: (Boolean) -> Unit,
     val onToggleAutoRestart: (Boolean) -> Unit,
+    val onToggleLanShare: (Boolean) -> Unit,
     val onRunNpmInstall: (String) -> Unit,
+    val onClearNodeModules: (LocalProject) -> Unit,
     val onSendStdin: (String) -> Unit,
+    val onRequestBatteryOptimizationExemption: () -> Unit,
+    val onToggleAutoStartOnBoot: (Boolean) -> Unit,
     val onCopyLogs: (String) -> Unit,
     val onExportLogs: (String) -> Unit,
     val onClearLogs: () -> Unit
@@ -185,6 +212,10 @@ fun MainScreen(
     isImporting: Boolean,
     isExporting: Boolean,
     configEditorState: ConfigEditorState?,
+    fileManagerState: FileManagerState?,
+    npmProjectSummary: NpmProjectSummary,
+    isIgnoringBatteryOptimizations: Boolean,
+    autoStartOnBoot: Boolean,
     snackbarHostState: SnackbarHostState,
     lastSnackbarIsError: Boolean,
     rustEngineVersion: String,
@@ -307,9 +338,11 @@ fun MainScreen(
                         onImportJsFile = callbacks.onImportJsFile,
                         onImportWaBotZip = callbacks.onImportWaBotZip,
                         onImportTelegramBotZip = callbacks.onImportTelegramBotZip,
+                        onCreateFromTemplate = callbacks.onCreateFromTemplate,
                         onSelectProject = callbacks.onSelectProject,
                         onOpenAndRunProject = callbacks.onOpenAndRunProject,
                         onEditConfig = callbacks.onOpenConfigEditor,
+                        onOpenFileManager = callbacks.onOpenFileManager,
                         onEditPort = { project -> portDialogProject = project },
                         onOpenInBrowser = callbacks.onOpenInBrowser,
                         onCopyUrl = callbacks.onCopyProjectUrl,
@@ -322,16 +355,25 @@ fun MainScreen(
                         selectedProject = selectedProject,
                         runnerState = runnerState,
                         logs = logs,
+                        npmSummary = npmProjectSummary,
+                        isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
+                        autoStartOnBoot = autoStartOnBoot,
                         onStart = callbacks.onStartActive,
                         onStop = callbacks.onStopActive,
                         onRestart = callbacks.onRestartActive,
                         onEditPort = { project -> portDialogProject = project },
                         onOpenInBrowser = callbacks.onOpenInBrowser,
                         onCopyUrl = callbacks.onCopyProjectUrl,
+                        onCopyLanUrl = callbacks.onCopyLanUrl,
+                        onCopyPairingCode = callbacks.onCopyPairingCode,
                         onToggleWakeLock = callbacks.onToggleWakeLock,
                         onToggleAutoRestart = callbacks.onToggleAutoRestart,
+                        onToggleLanShare = callbacks.onToggleLanShare,
                         onRunNpmInstall = callbacks.onRunNpmInstall,
+                        onClearNodeModules = callbacks.onClearNodeModules,
                         onSendStdin = callbacks.onSendStdin,
+                        onRequestBatteryOptimizationExemption = callbacks.onRequestBatteryOptimizationExemption,
+                        onToggleAutoStartOnBoot = callbacks.onToggleAutoStartOnBoot,
                         onCopyLogs = callbacks.onCopyLogs,
                         onExportLogs = callbacks.onExportLogs,
                         onClearLogs = callbacks.onClearLogs,
@@ -359,6 +401,21 @@ fun MainScreen(
             onContentChange = callbacks.onConfigContentChange,
             onSave = callbacks.onSaveConfig,
             onDismiss = callbacks.onDismissConfigEditor
+        )
+    }
+
+    fileManagerState?.let { fmState ->
+        FileManagerDialog(
+            state = fmState,
+            onNavigateDir = callbacks.onNavigateFileManagerDir,
+            onOpenFile = callbacks.onOpenFileInManager,
+            onContentChange = callbacks.onFileManagerContentChange,
+            onSaveFile = callbacks.onSaveFileInManager,
+            onCloseEditor = callbacks.onCloseFileInManager,
+            onDeleteFile = callbacks.onDeleteFileInManager,
+            onResetWaSession = { callbacks.onResetWaSession(fmState.project) },
+            onSetEntryPoint = { item -> callbacks.onSetEntryPoint(fmState.project, item) },
+            onDismiss = callbacks.onDismissFileManager
         )
     }
 
@@ -587,9 +644,11 @@ private fun ProjectsTab(
     onImportJsFile: () -> Unit,
     onImportWaBotZip: () -> Unit,
     onImportTelegramBotZip: () -> Unit,
+    onCreateFromTemplate: (StarterTemplate) -> Unit,
     onSelectProject: (LocalProject) -> Unit,
     onOpenAndRunProject: (LocalProject) -> Unit,
     onEditConfig: (LocalProject) -> Unit,
+    onOpenFileManager: (LocalProject) -> Unit,
     onEditPort: (LocalProject) -> Unit,
     onOpenInBrowser: (LocalProject) -> Unit,
     onCopyUrl: (LocalProject) -> Unit,
@@ -727,6 +786,42 @@ private fun ProjectsTab(
 
                 item {
                     Spacer(modifier = Modifier.height(6.dp))
+                    SectionHeader(
+                        eyebrow = "TEMPLATE SIAP PAKAI",
+                        title = "Buat proyek instan",
+                        subtitle = "Mulai cepat tanpa perlu menyiapkan file ZIP dari luar."
+                    )
+                }
+
+                item {
+                    Surface(
+                        color = extended.surface,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, extended.border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            StarterTemplate.entries.forEachIndexed { idx, template ->
+                                if (idx > 0) {
+                                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+                                }
+                                ImportActionRow(
+                                    badge = template.badge,
+                                    title = template.title,
+                                    description = template.description,
+                                    enabled = !isImporting,
+                                    onClick = { onCreateFromTemplate(template) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Spacer(modifier = Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -749,7 +844,7 @@ private fun ProjectsTab(
                     item {
                         EmptyStateCard(
                             title = "Belum ada proyek",
-                            description = "Upload ZIP website statis, script .js, bot WhatsApp, atau bot Telegram di atas untuk mulai menjalankan secara lokal."
+                            description = "Upload ZIP website statis, script .js, bot WhatsApp, atau buat dari Template Siap Pakai."
                         )
                     }
                 } else {
@@ -773,6 +868,7 @@ private fun ProjectsTab(
                             onSelect = { onSelectProject(project) },
                             onOpenAndRun = { onOpenAndRunProject(project) },
                             onEditConfig = { onEditConfig(project) },
+                            onOpenFileManager = { onOpenFileManager(project) },
                             onEditPort = { onEditPort(project) },
                             onOpenInBrowser = { onOpenInBrowser(project) },
                             onCopyUrl = { onCopyUrl(project) },
@@ -935,6 +1031,7 @@ private fun ProjectCard(
     onSelect: () -> Unit,
     onOpenAndRun: () -> Unit,
     onEditConfig: () -> Unit,
+    onOpenFileManager: () -> Unit,
     onEditPort: () -> Unit,
     onOpenInBrowser: () -> Unit,
     onCopyUrl: () -> Unit,
@@ -1010,6 +1107,27 @@ private fun ProjectCard(
                             .background(extended.surface)
                             .border(1.dp, extended.borderStrong, RoundedCornerShape(8.dp))
                     ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    "Kelola File",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = extended.textPrimary
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = LocalRunIcons.Terminal,
+                                    contentDescription = null,
+                                    tint = extended.textSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenFileManager()
+                            }
+                        )
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -1473,16 +1591,25 @@ private fun RunnerTab(
     selectedProject: LocalProject?,
     runnerState: RunnerForegroundService.RunnerState,
     logs: List<RunnerForegroundService.LogEntry>,
+    npmSummary: NpmProjectSummary,
+    isIgnoringBatteryOptimizations: Boolean,
+    autoStartOnBoot: Boolean,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onRestart: () -> Unit,
     onEditPort: (LocalProject) -> Unit,
     onOpenInBrowser: (LocalProject) -> Unit,
     onCopyUrl: (LocalProject) -> Unit,
+    onCopyLanUrl: (Int) -> Unit,
+    onCopyPairingCode: (String) -> Unit,
     onToggleWakeLock: (Boolean) -> Unit,
     onToggleAutoRestart: (Boolean) -> Unit,
+    onToggleLanShare: (Boolean) -> Unit,
     onRunNpmInstall: (String) -> Unit,
+    onClearNodeModules: (LocalProject) -> Unit,
     onSendStdin: (String) -> Unit,
+    onRequestBatteryOptimizationExemption: () -> Unit,
+    onToggleAutoStartOnBoot: (Boolean) -> Unit,
     onCopyLogs: (String) -> Unit,
     onExportLogs: (String) -> Unit,
     onClearLogs: () -> Unit,
@@ -1495,6 +1622,8 @@ private fun RunnerTab(
     var previewEnabled by rememberSaveable { mutableStateOf(true) }
     var viewport by rememberSaveable { mutableStateOf(PreviewViewport.MOBILE) }
     var logFilter by rememberSaveable { mutableStateOf(LogFilter.ALL) }
+    var wrapLogs by rememberSaveable { mutableStateOf(false) }
+    var showConfirmDeleteNodeModules by remember { mutableStateOf(false) }
     var previewReloadKey by remember { mutableIntStateOf(0) }
     val logListState = rememberLazyListState()
 
@@ -1736,6 +1865,129 @@ private fun RunnerTab(
                         checked = runnerState.autoRestartEnabled,
                         onCheckedChange = onToggleAutoRestart
                     )
+
+                    if (isSelectedWeb) {
+                        HorizontalDivider(thickness = 1.dp, color = extended.border)
+                        RunnerSettingToggleRow(
+                            title = "Bagikan ke Wi-Fi (LAN 0.0.0.0)",
+                            subtitle = if (runnerState.webBindLan) {
+                                val ip = runnerState.lanIpAddress ?: "IP Wi-Fi"
+                                "Aktif — bisa dibuka di http://$ip:${selectedProject?.port ?: 8081}"
+                            } else {
+                                "Nonaktif — hanya 127.0.0.1 di HP ini"
+                            },
+                            checked = runnerState.webBindLan,
+                            onCheckedChange = onToggleLanShare
+                        )
+                        if (runnerState.webBindLan && runnerState.webServerRunning) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val lanText = runnerState.lanIpAddress?.let {
+                                    "http://$it:${runnerState.webServerPort}"
+                                } ?: "Wi-Fi/Hotspot belum terdeteksi"
+                                Text(
+                                    text = lanText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = extended.running,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(
+                                    onClick = { onCopyLanUrl(runnerState.webServerPort) },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = "Copy LAN",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = extended.textPrimary
+                                    )
+                                }
+                            }
+                        }
+                    } else if (runnerState.botRunning && runnerState.lanIpAddress != null && selectedProject != null) {
+                        HorizontalDivider(thickness = 1.dp, color = extended.border)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "IP Wi-Fi lokal: ${runnerState.lanIpAddress}:${selectedProject.port}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extended.textSecondary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { onCopyLanUrl(selectedProject.port) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = "Copy URL",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extended.textPrimary
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+
+                    RunnerSettingToggleRow(
+                        title = "Auto-Start saat HP Boot",
+                        subtitle = if (autoStartOnBoot) {
+                            "Aktif — proyek terakhir otomatis berjalan setelah HP menyala"
+                        } else {
+                            "Nonaktif — jalankan proyek secara manual"
+                        },
+                        checked = autoStartOnBoot,
+                        onCheckedChange = onToggleAutoStartOnBoot
+                    )
+
+                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Batasan Baterai (Hosting 24 Jam)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = extended.textPrimary
+                            )
+                            Text(
+                                text = if (isIgnoringBatteryOptimizations) {
+                                    "Bebas batasan — aman berjalan di latar belakang"
+                                } else {
+                                    "Masih dibatasi sistem — berisiko dimatikan saat layar mati"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (isIgnoringBatteryOptimizations) extended.running else extended.warning
+                            )
+                        }
+                        if (!isIgnoringBatteryOptimizations) {
+                            OutlinedButton(
+                                onClick = onRequestBatteryOptimizationExemption,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, extended.warningBorder),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = "Izinkan",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extended.warning
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1887,12 +2139,83 @@ private fun RunnerTab(
                             isSelectedWeb -> "Proyek website statis umumnya tidak memerlukan npm install."
                             selectedProject.kind == ProjectKind.TELEGRAM_BOT && selectedProject.runtime == RuntimeKind.PYTHON ->
                                 "Bot Telegram Python terdeteksi — kelola library Python di environment runtime."
+                            npmSummary.hasPackageJson ->
+                                "package.json: ${npmSummary.dependencyCount} paket • node_modules: ${if (npmSummary.hasNodeModules) "Terpasang" else "Belum ada"}"
                             else -> "Contoh: npm install atau npm install @whiskeysockets/baileys"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = extended.textTertiary
                     )
+
+                    if (!isSelectedWeb && selectedProject.runtime == RuntimeKind.NODE) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            ViewportToggleChip(
+                                label = "npm install",
+                                selected = false,
+                                onClick = {
+                                    npmCommand = "npm install"
+                                    onRunNpmInstall("npm install")
+                                }
+                            )
+                            ViewportToggleChip(
+                                label = "npm ls --depth=0",
+                                selected = false,
+                                onClick = {
+                                    npmCommand = "npm ls --depth=0"
+                                    onRunNpmInstall("npm ls --depth=0")
+                                }
+                            )
+                            if (npmSummary.hasNodeModules) {
+                                ViewportToggleChip(
+                                    label = "Hapus node_modules",
+                                    selected = false,
+                                    onClick = { showConfirmDeleteNodeModules = true }
+                                )
+                            }
+                        }
+                    }
                 }
+            }
+
+            if (showConfirmDeleteNodeModules) {
+                AlertDialog(
+                    onDismissRequest = { showConfirmDeleteNodeModules = false },
+                    containerColor = extended.surface,
+                    titleContentColor = extended.textPrimary,
+                    textContentColor = extended.textSecondary,
+                    title = { Text("Hapus node_modules?", style = MaterialTheme.typography.titleLarge) },
+                    text = {
+                        Text(
+                            text = "Folder node_modules pada \"${selectedProject.name}\" akan dihapus. Jalankan npm install setelahnya untuk memasang ulang paket.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                showConfirmDeleteNodeModules = false
+                                onClearNodeModules(selectedProject)
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = extended.error,
+                                contentColor = extended.textOnAccent
+                            )
+                        ) {
+                            Text("Hapus", style = MaterialTheme.typography.labelLarge)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { showConfirmDeleteNodeModules = false }) {
+                            Text("Batal", color = extended.textSecondary)
+                        }
+                    }
+                )
             }
         }
 
@@ -2083,10 +2406,22 @@ private fun RunnerTab(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                         horizontalArrangement = Arrangement.End,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        TextButton(
+                            onClick = { wrapLogs = !wrapLogs },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (wrapLogs) "Wrap: ON" else "Wrap: OFF",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (wrapLogs) extended.running else extended.textSecondary
+                            )
+                        }
+
                         TextButton(
                             onClick = { onCopyLogs(combinedFilteredText) },
                             enabled = filteredLogs.isNotEmpty(),
@@ -2145,6 +2480,50 @@ private fun RunnerTab(
                         }
                     }
 
+                    runnerState.latestPairingCode?.takeIf { runnerState.botRunning }?.let { pairingCode ->
+                        HorizontalDivider(thickness = 1.dp, color = extended.runningBorder)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(extended.runningSurface)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "WHATSAPP PAIRING CODE",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extended.running
+                                )
+                                Text(
+                                    text = pairingCode,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = extended.textPrimary
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { onCopyPairingCode(pairingCode) },
+                                shape = RoundedCornerShape(7.dp),
+                                border = BorderStroke(1.dp, extended.runningBorder),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = LocalRunIcons.Copy,
+                                    contentDescription = null,
+                                    tint = extended.running,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = "Copy Code",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extended.running
+                                )
+                            }
+                        }
+                    }
+
                     HorizontalDivider(thickness = 1.dp, color = extended.border)
 
                     Box(
@@ -2165,11 +2544,16 @@ private fun RunnerTab(
                                 color = extended.textTertiary
                             )
                         } else {
+                            val listModifier = if (wrapLogs) {
+                                Modifier.fillMaxSize()
+                            } else {
+                                Modifier
+                                    .fillMaxSize()
+                                    .horizontalScroll(rememberScrollState())
+                            }
                             LazyColumn(
                                 state = logListState,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .horizontalScroll(rememberScrollState()),
+                                modifier = listModifier,
                                 verticalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 items(items = filteredLogs, key = { it.id }) { entry ->
@@ -2190,7 +2574,7 @@ private fun RunnerTab(
                                             lineHeight = 16.sp
                                         ),
                                         color = color,
-                                        softWrap = false
+                                        softWrap = wrapLogs
                                     )
                                 }
                             }
@@ -2588,6 +2972,348 @@ private fun ConfigEditorDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun FileManagerDialog(
+    state: FileManagerState,
+    onNavigateDir: (String) -> Unit,
+    onOpenFile: (ProjectFileItem) -> Unit,
+    onContentChange: (String) -> Unit,
+    onSaveFile: () -> Unit,
+    onCloseEditor: () -> Unit,
+    onDeleteFile: (ProjectFileItem) -> Unit,
+    onResetWaSession: () -> Unit,
+    onSetEntryPoint: (ProjectFileItem) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val extended = LocalRunThemeTokens.colors
+    var pendingDeleteItem by remember { mutableStateOf<ProjectFileItem?>(null) }
+    var showConfirmResetWa by remember { mutableStateOf(false) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            color = extended.surface,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, extended.borderStrong),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 24.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (state.editingFile != null) "EDIT FILE PROYEK" else "KELOLA FILE PROYEK",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = extended.textTertiary
+                        )
+                        Text(
+                            text = state.editingFile?.relativePath ?: state.project.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = extended.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Tutup",
+                            tint = extended.textSecondary
+                        )
+                    }
+                }
+
+                if (state.editingFile != null) {
+                    OutlinedTextField(
+                        value = state.editingContent,
+                        onValueChange = onContentChange,
+                        textStyle = MaterialTheme.typography.labelMedium.copy(
+                            color = extended.textPrimary,
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp
+                        ),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = extended.borderStrong,
+                            unfocusedBorderColor = extended.border,
+                            cursorColor = extended.textPrimary,
+                            focusedContainerColor = extended.consoleBackground,
+                            unfocusedContainerColor = extended.consoleBackground
+                        ),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(290.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = onCloseEditor) {
+                            Text("Kembali", color = extended.textSecondary)
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(
+                            onClick = onSaveFile,
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = extended.textPrimary,
+                                contentColor = extended.textOnAccent
+                            )
+                        ) {
+                            Text("Simpan", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                } else {
+                    val rootCanonical = remember(state.project.rootDir) {
+                        runCatching { File(state.project.rootDir).canonicalPath }.getOrDefault(state.project.rootDir)
+                    }
+                    val currentCanonical = remember(state.currentDir) {
+                        runCatching { File(state.currentDir).canonicalPath }.getOrDefault(state.currentDir)
+                    }
+                    val isSubfolder = currentCanonical != rootCanonical
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (isSubfolder) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val parent = File(currentCanonical).parent ?: rootCanonical
+                                        onNavigateDir(parent)
+                                    },
+                                    shape = RoundedCornerShape(7.dp),
+                                    border = BorderStroke(1.dp, extended.borderStrong),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier.height(30.dp)
+                                ) {
+                                    Text("↑ Naik", style = MaterialTheme.typography.labelSmall, color = extended.textPrimary)
+                                }
+                            }
+                            val relDir = if (!isSubfolder) "/" else "/" + currentCanonical.removePrefix(rootCanonical + File.separator)
+                            Text(
+                                text = relDir,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = extended.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        if (state.hasWaSessionDir) {
+                            OutlinedButton(
+                                onClick = { showConfirmResetWa = true },
+                                shape = RoundedCornerShape(7.dp),
+                                border = BorderStroke(1.dp, extended.errorBorder),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.height(30.dp)
+                            ) {
+                                Text(
+                                    text = "Reset Sesi WA",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = extended.error
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+
+                    if (state.items.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Folder kosong.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extended.textTertiary
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(290.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items(items = state.items, key = { it.absolutePath }) { item ->
+                                val isEntry = !item.isDirectory && pathsEqual(state.project.entryFile, item.absolutePath)
+                                val canBeEntry = !item.isDirectory && (
+                                    item.name.endsWith(".js", ignoreCase = true) ||
+                                        item.name.endsWith(".mjs", ignoreCase = true) ||
+                                        item.name.endsWith(".cjs", ignoreCase = true) ||
+                                        item.name.endsWith(".py", ignoreCase = true) ||
+                                        item.name.endsWith(".html", ignoreCase = true)
+                                    )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(extended.surfaceElevated)
+                                        .border(
+                                            1.dp,
+                                            if (isEntry) extended.runningBorder else extended.border,
+                                            RoundedCornerShape(8.dp)
+                                        )
+                                        .clickable { onOpenFile(item) }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = if (item.isDirectory) "DIR" else "FILE",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (item.isDirectory) extended.warning else extended.textTertiary
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = extended.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val meta = buildString {
+                                            if (item.isDirectory) {
+                                                append("Folder")
+                                            } else {
+                                                append("${item.sizeBytes} B")
+                                            }
+                                            if (isEntry) {
+                                                append(" • ENTRY POINT")
+                                            }
+                                        }
+                                        Text(
+                                            text = meta,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isEntry) extended.running else extended.textSecondary
+                                        )
+                                    }
+
+                                    if (canBeEntry && !isEntry) {
+                                        TextButton(
+                                            onClick = { onSetEntryPoint(item) },
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                        ) {
+                                            Text(
+                                                text = "Set Entry",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = extended.textPrimary
+                                            )
+                                        }
+                                    }
+                                    IconButton(
+                                        onClick = { pendingDeleteItem = item },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Hapus",
+                                            tint = extended.error,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pendingDeleteItem?.let { item ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteItem = null },
+            containerColor = extended.surface,
+            titleContentColor = extended.textPrimary,
+            textContentColor = extended.textSecondary,
+            title = { Text("Hapus ${if (item.isDirectory) "folder" else "file"}?", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Text(
+                    text = "\"${item.name}\" akan dihapus permanen dari proyek.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDeleteItem = null
+                        onDeleteFile(item)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = extended.error,
+                        contentColor = extended.textOnAccent
+                    )
+                ) {
+                    Text("Hapus", style = MaterialTheme.typography.labelLarge)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteItem = null }) {
+                    Text("Batal", color = extended.textSecondary)
+                }
+            }
+        )
+    }
+
+    if (showConfirmResetWa) {
+        AlertDialog(
+            onDismissRequest = { showConfirmResetWa = false },
+            containerColor = extended.surface,
+            titleContentColor = extended.textPrimary,
+            textContentColor = extended.textSecondary,
+            title = { Text("Reset Sesi WhatsApp?", style = MaterialTheme.typography.titleLarge) },
+            text = {
+                Text(
+                    text = "Folder sesi auth Baileys akan dihapus agar Anda bisa pairing ulang dari awal.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showConfirmResetWa = false
+                        onResetWaSession()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = extended.error,
+                        contentColor = extended.textOnAccent
+                    )
+                ) {
+                    Text("Reset Sesi", style = MaterialTheme.typography.labelLarge)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showConfirmResetWa = false }) {
+                    Text("Batal", color = extended.textSecondary)
+                }
+            }
+        )
     }
 }
 

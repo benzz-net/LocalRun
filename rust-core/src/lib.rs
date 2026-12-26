@@ -1,5 +1,5 @@
 use jni::objects::{JClass, JString};
-use jni::sys::{jint, jstring};
+use jni::sys::{jboolean, jint, jstring};
 use jni::JNIEnv;
 use regex::Regex;
 use serde::Serialize;
@@ -1089,7 +1089,7 @@ fn stop_server_locked(slot: &mut Option<ServerHandle>) -> Option<u16> {
     Some(handle.port)
 }
 
-pub fn start_static_server(root_dir: &str, requested_port: u16) -> ServerResponse {
+pub fn start_static_server(root_dir: &str, requested_port: u16, bind_all: bool) -> ServerResponse {
     let provided = Path::new(root_dir);
     if !provided.is_dir() {
         return ServerResponse {
@@ -1124,7 +1124,12 @@ pub fn start_static_server(root_dir: &str, requested_port: u16) -> ServerRespons
 
     stop_server_locked(&mut slot);
 
-    let bind_addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, requested_port);
+    let host_ip = if bind_all {
+        Ipv4Addr::UNSPECIFIED
+    } else {
+        Ipv4Addr::LOCALHOST
+    };
+    let bind_addr = SocketAddrV4::new(host_ip, requested_port);
     let listener = match TcpListener::bind(bind_addr) {
         Ok(l) => l,
         Err(err) => {
@@ -1135,8 +1140,8 @@ pub fn start_static_server(root_dir: &str, requested_port: u16) -> ServerRespons
                 url: None,
                 root_dir: Some(canonical_root.to_string_lossy().into_owned()),
                 message: format!(
-                    "Gagal menjalankan server pada 127.0.0.1:{}: {}",
-                    requested_port, err
+                    "Gagal menjalankan server pada {}:{}: {}",
+                    host_ip, requested_port, err
                 ),
             };
         }
@@ -1230,6 +1235,8 @@ pub fn start_static_server(root_dir: &str, requested_port: u16) -> ServerRespons
     };
     let entries_preview = list_dir_entries_summary(&resolved_root, 10);
 
+    let bind_note = if bind_all { " (LAN 0.0.0.0)" } else { "" };
+
     ServerResponse {
         ok: true,
         running: true,
@@ -1237,8 +1244,9 @@ pub fn start_static_server(root_dir: &str, requested_port: u16) -> ServerRespons
         url: Some(url.clone()),
         root_dir: Some(root_str.clone()),
         message: format!(
-            "Server lokal aktif di {}{} | Root: {} | File: {}",
+            "Server lokal aktif di {}{}{} | Root: {} | File: {}",
             url,
+            bind_note,
             default_html_notice,
             root_str,
             entries_preview.join(", ")
@@ -2122,6 +2130,7 @@ pub extern "system" fn Java_com_localrun_app_RustBridge_startWebServer(
     _class: JClass,
     root_dir: JString,
     port: jint,
+    bind_all: jboolean,
 ) -> jstring {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let root = match jni_read_string(&mut env, &root_dir) {
@@ -2149,7 +2158,7 @@ pub extern "system" fn Java_com_localrun_app_RustBridge_startWebServer(
             };
         }
 
-        start_static_server(&root, port as u16)
+        start_static_server(&root, port as u16, bind_all != 0)
     }));
 
     match result {

@@ -69,3 +69,55 @@ data class ConfigFileOption(
     val absolutePath: String,
     val exists: Boolean
 )
+
+data class ProjectFileItem(
+    val name: String,
+    val relativePath: String,
+    val absolutePath: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long
+)
+
+enum class StarterTemplate(
+    val id: String,
+    val badge: String,
+    val title: String,
+    val description: String,
+    val projectKind: ProjectKind
+) {
+    STATIC_WEB(
+        id = "static_web",
+        badge = ProjectKind.STATIC_WEB.badge,
+        title = "Web Statis Minimal",
+        description = "Halaman HTML/CSS/JS siap preview di WebView & LAN.",
+        projectKind = ProjectKind.STATIC_WEB
+    ),
+    NODE_API(
+        id = "node_api",
+        badge = ProjectKind.JS_SCRIPT.badge,
+        title = "HTTP API Server (Node.js)",
+        description = "REST API ringan pakai node:http tanpa perlu npm install.",
+        projectKind = ProjectKind.JS_SCRIPT
+    ),
+    WA_BOT(
+        id = "wa_bot",
+        badge = ProjectKind.WA_BOT.badge,
+        title = "Bot WA Baileys (Pairing Code)",
+        description = "Template bot WA dengan input nomor via stdin & libsignal HTTPS.",
+        projectKind = ProjectKind.WA_BOT
+    ),
+    TELEGRAM_BOT(
+        id = "telegram_bot",
+        badge = ProjectKind.TELEGRAM_BOT.badge,
+        title = "Bot Telegram (Telegraf)",
+        description = "Template bot Telegram membaca BOT_TOKEN dari file .env.",
+        projectKind = ProjectKind.TELEGRAM_BOT
+    )
+}
+
+data class NpmProjectSummary(
+    val hasPackageJson: Boolean = false,
+    val dependencyCount: Int = 0,
+    val hasNodeModules: Boolean = false
+)
+

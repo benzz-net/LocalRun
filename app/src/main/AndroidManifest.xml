@@ -16,6 +16,10 @@
     <!-- WakeLock opsional agar CPU tidak masuk deep sleep saat menjalankan bot -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- Optimasi hosting 24 jam: bebas batasan baterai & auto-start saat HP menyala -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <application
         android:allowBackup="false"
         android:extractNativeLibs="true"
@@ -46,6 +50,16 @@
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Menjalankan local HTTP static preview server dan runtime bot Node.js offline atas permintaan pengguna." />
         </service>
+
+        <receiver
+            android:name=".BootCompletedReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+            </intent-filter>
+        </receiver>
 
     </application>
 

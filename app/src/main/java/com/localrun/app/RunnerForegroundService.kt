@@ -42,6 +42,8 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.net.Inet4Address
+import java.net.NetworkInterface
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -94,6 +96,8 @@ class RunnerForegroundService : Service() {
         val webProjectId: String? = null,
         val webProjectName: String? = null,
         val webStartedAtMillis: Long? = null,
+        val webBindLan: Boolean = false,
+        val lanIpAddress: String? = null,
         val botRunning: Boolean = false,
         val botScriptPath: String? = null,
         val botProjectId: String? = null,
@@ -102,6 +106,7 @@ class RunnerForegroundService : Service() {
         val botPort: Int = 0,
         val botRuntimeLabel: String? = null,
         val botStartedAtMillis: Long? = null,
+        val latestPairingCode: String? = null,
         val wakeLockEnabled: Boolean = false,
         val wakeLockHeld: Boolean = false,
         val autoRestartEnabled: Boolean = false,
@@ -458,6 +463,7 @@ class RunnerForegroundService : Service() {
                     startedAtMillis = startedAt
                 )
             }
+            val lanIp = resolveLocalLanIp()
             _state.update { current ->
                 val newMode = resolveMode(webRunning = current.webServerRunning, botRunning = true)
                 current.copy(
@@ -470,6 +476,8 @@ class RunnerForegroundService : Service() {
                     botPort = config.port,
                     botRuntimeLabel = config.runtimeKind.label,
                     botStartedAtMillis = startedAt,
+                    lanIpAddress = lanIp ?: current.lanIpAddress,
+                    latestPairingCode = if (attempt == 0) null else current.latestPairingCode,
                     autoRestartCountdownSec = null,
                     autoRestartAttempt = attempt,
                     lastError = if (attempt == 0) null else current.lastError,
@@ -528,6 +536,7 @@ class RunnerForegroundService : Service() {
                 botPort = 0,
                 botRuntimeLabel = null,
                 botStartedAtMillis = null,
+                latestPairingCode = null,
                 childRamMb = 0,
                 statusMessage = "Proses bot dihentikan."
             )
@@ -708,12 +717,39 @@ class RunnerForegroundService : Service() {
     private fun handleIncomingLog(source: LogSource, line: String) {
         val parsed = RustBridge.parseNodeErrorResult(line)
         val matchedError = if (parsed.matched) parsed else null
+        val detectedPairing = if (source == LogSource.STDOUT || source == LogSource.STDERR) {
+            extractPairingCode(line)
+        } else {
+            null
+        }
 
-        if (matchedError != null) {
-            _state.update { current -> current.copy(lastError = matchedError) }
+        if (matchedError != null || detectedPairing != null) {
+            _state.update { current ->
+                current.copy(
+                    lastError = matchedError ?: current.lastError,
+                    latestPairingCode = detectedPairing ?: current.latestPairingCode
+                )
+            }
         }
 
         emitLog(source, line, matchedError)
+    }
+
+    private fun extractPairingCode(rawLine: String): String? {
+        val clean = rawLine.replace(ANSI_ESCAPE_REGEX, "").trim()
+        if (clean.isEmpty()) return null
+        val labelMatch = PAIRING_LABEL_REGEX.find(clean)
+        if (labelMatch != null) {
+            return labelMatch.groupValues[1].uppercase(Locale.US)
+        }
+        val lower = clean.lowercase(Locale.US)
+        if (lower.contains("pairing") || lower.contains("kode") || lower.contains("code")) {
+            val codeMatch = PAIRING_CODE_REGEX.find(clean)
+            if (codeMatch != null) {
+                return codeMatch.groupValues[1].uppercase(Locale.US)
+            }
+        }
+        return null
     }
 
     private fun sendInputInternal(text: String) {
@@ -1563,6 +1599,7 @@ class RunnerForegroundService : Service() {
 
         const val EXTRA_WEB_ROOT_DIR = "extra_web_root_dir"
         const val EXTRA_WEB_PORT = "extra_web_port"
+        const val EXTRA_WEB_BIND_LAN = "extra_web_bind_lan"
         const val EXTRA_PROJECT_ID = "extra_project_id"
         const val EXTRA_PROJECT_NAME = "extra_project_name"
         const val EXTRA_PROJECT_KIND = "extra_project_kind"
@@ -1576,6 +1613,40 @@ class RunnerForegroundService : Service() {
         const val EXTRA_ENABLE_WAKELOCK = "extra_enable_wakelock"
         const val EXTRA_AUTO_RESTART = "extra_auto_restart"
         const val EXTRA_IS_ONE_SHOT = "extra_is_one_shot"
+
+        private val ANSI_ESCAPE_REGEX = Regex("\\u001B\\[[0-9;]*[A-Za-z]")
+        private val PAIRING_LABEL_REGEX = Regex(
+            "(?:pairing\\s*code|kode\\s*pairing)\\s*[:=\\-]?\\s*([A-Z0-9]{4}-[A-Z0-9]{4})",
+            RegexOption.IGNORE_CASE
+        )
+        private val PAIRING_CODE_REGEX = Regex("\\b([A-Z0-9]{4}-[A-Z0-9]{4})\\b")
+
+        fun resolveLocalLanIp(): String? {
+            return runCatching {
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
+                var fallback: String? = null
+                while (interfaces.hasMoreElements()) {
+                    val iface = interfaces.nextElement()
+                    if (!iface.isUp || iface.isLoopback) continue
+                    val addrs = iface.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val addr = addrs.nextElement()
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                            val ip = addr.hostAddress ?: continue
+                            if (iface.name.startsWith("wlan", ignoreCase = true) ||
+                                iface.name.startsWith("ap", ignoreCase = true)
+                            ) {
+                                return@runCatching ip
+                            }
+                            if (fallback == null) {
+                                fallback = ip
+                            }
+                        }
+                    }
+                }
+                fallback
+            }.getOrNull()
+        }
 
         private val logIdCounter = AtomicLong(1L)
         private val historyLock = Any()
@@ -1793,7 +1864,8 @@ class RunnerForegroundService : Service() {
             port: Int = LocalProject.DEFAULT_WEB_PORT,
             projectId: String = "",
             projectName: String = "Website Statis",
-            enableWakeLock: Boolean = false
+            enableWakeLock: Boolean = false,
+            bindLan: Boolean = false
         ) {
             val intent = Intent(context, RunnerForegroundService::class.java).apply {
                 action = ACTION_START_WEB
@@ -1802,6 +1874,7 @@ class RunnerForegroundService : Service() {
                 putExtra(EXTRA_PROJECT_ID, projectId)
                 putExtra(EXTRA_PROJECT_NAME, projectName)
                 putExtra(EXTRA_ENABLE_WAKELOCK, enableWakeLock)
+                putExtra(EXTRA_WEB_BIND_LAN, bindLan)
             }
             ContextCompat.startForegroundService(context, intent)
         }
@@ -1812,7 +1885,8 @@ class RunnerForegroundService : Service() {
             port: Int = LocalProject.DEFAULT_WEB_PORT,
             projectId: String = "",
             projectName: String = "Website Statis",
-            enableWakeLock: Boolean = false
+            enableWakeLock: Boolean = false,
+            bindLan: Boolean = false
         ) {
             val intent = Intent(context, RunnerForegroundService::class.java).apply {
                 action = ACTION_RESTART_WEB
@@ -1821,6 +1895,7 @@ class RunnerForegroundService : Service() {
                 putExtra(EXTRA_PROJECT_ID, projectId)
                 putExtra(EXTRA_PROJECT_NAME, projectName)
                 putExtra(EXTRA_ENABLE_WAKELOCK, enableWakeLock)
+                putExtra(EXTRA_WEB_BIND_LAN, bindLan)
             }
             ContextCompat.startForegroundService(context, intent)
         }

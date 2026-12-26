@@ -10,13 +10,16 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.system.Os
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -26,6 +29,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import com.localrun.app.ui.ConfigEditorState
+import com.localrun.app.ui.FileManagerState
 import com.localrun.app.ui.LocalRunTab
 import com.localrun.app.ui.LocalRunTheme
 import com.localrun.app.ui.MainScreen
@@ -50,8 +54,8 @@ import java.util.zip.ZipOutputStream
 /**
  * Activity utama LocalRun yang menghubungkan UI Jetpack Compose
  * dengan `RunnerForegroundService`, `RustBridge`, SAF file pickers,
- * editor config/.env, backup ZIP, export log, histori hosting,
- * dan persistensi preferensi tema Dark/Light.
+ * editor config/.env, file manager, template proyek, LAN share,
+ * backup ZIP, export log, histori hosting, dan optimasi 24 jam.
  */
 class MainActivity : ComponentActivity() {
 
@@ -64,8 +68,13 @@ class MainActivity : ComponentActivity() {
     private var notificationPermissionGranted by mutableStateOf(true)
     private var wakeLockPreference by mutableStateOf(false)
     private var autoRestartPreference by mutableStateOf(false)
+    private var lanSharePreference by mutableStateOf(false)
+    private var autoStartOnBootPreference by mutableStateOf(false)
+    private var isIgnoringBatteryOptimizations by mutableStateOf(true)
 
     private var configEditorState by mutableStateOf<ConfigEditorState?>(null)
+    private var fileManagerState by mutableStateOf<FileManagerState?>(null)
+    private var npmProjectSummary by mutableStateOf(NpmProjectSummary())
     private var pendingExportProject by mutableStateOf<LocalProject?>(null)
     private var pendingExportLogText by mutableStateOf<String?>(null)
 
@@ -145,6 +154,7 @@ class MainActivity : ComponentActivity() {
         loadProjectsFromStorage()
         RunnerForegroundService.ensureHistoryLoaded(this)
         notificationPermissionGranted = hasNotificationPermission()
+        isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations()
         applySystemBarAppearance(isDarkTheme)
         requestNotificationPermissionIfNeeded()
 
@@ -170,8 +180,15 @@ class MainActivity : ComponentActivity() {
                 } else {
                     runnerState.copy(
                         wakeLockEnabled = wakeLockPreference,
-                        autoRestartEnabled = autoRestartPreference
+                        autoRestartEnabled = autoRestartPreference,
+                        webBindLan = lanSharePreference
                     )
+                }
+
+                LaunchedEffect(currentSelected?.id, currentSelected?.rootDir, runnerState.botRunning) {
+                    npmProjectSummary = withContext(Dispatchers.IO) {
+                        inspectNpmProject(currentSelected)
+                    }
                 }
 
                 MainScreen(
@@ -184,6 +201,10 @@ class MainActivity : ComponentActivity() {
                     isImporting = isImporting,
                     isExporting = isExporting,
                     configEditorState = configEditorState,
+                    fileManagerState = fileManagerState,
+                    npmProjectSummary = npmProjectSummary,
+                    isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
+                    autoStartOnBoot = autoStartOnBootPreference,
                     snackbarHostState = snackbarHostState,
                     lastSnackbarIsError = lastSnackbarIsError,
                     rustEngineVersion = rustVersion,
@@ -206,6 +227,7 @@ class MainActivity : ComponentActivity() {
                         onImportTelegramBotZip = {
                             telegramBotZipPicker.launch(ZIP_MIME_TYPES)
                         },
+                        onCreateFromTemplate = ::createProjectFromTemplate,
                         onSelectProject = { project ->
                             selectedProjectId = project.id
                             saveSelectedProjectId(project.id)
@@ -224,9 +246,28 @@ class MainActivity : ComponentActivity() {
                         },
                         onSaveConfig = ::saveConfigFile,
                         onDismissConfigEditor = { configEditorState = null },
+                        onOpenFileManager = ::openFileManager,
+                        onNavigateFileManagerDir = ::navigateFileManagerDir,
+                        onOpenFileInManager = ::openFileInManager,
+                        onFileManagerContentChange = { text ->
+                            fileManagerState = fileManagerState?.copy(editingContent = text)
+                        },
+                        onSaveFileInManager = ::saveFileInManager,
+                        onCloseFileInManager = {
+                            fileManagerState = fileManagerState?.copy(editingFile = null, editingContent = "")
+                        },
+                        onDeleteFileInManager = ::deleteFileInManager,
+                        onResetWaSession = ::resetWaSession,
+                        onSetEntryPoint = ::setProjectEntryPoint,
+                        onDismissFileManager = { fileManagerState = null },
                         onUpdateProjectPort = ::updateProjectPort,
                         onOpenInBrowser = ::openProjectInBrowser,
                         onCopyProjectUrl = ::copyProjectUrl,
+                        onCopyLanUrl = ::copyLanUrl,
+                        onCopyPairingCode = { code ->
+                            copyToClipboard("WhatsApp Pairing Code", code)
+                            showToast("Pairing code disalin: $code", false)
+                        },
                         onExportProjectZip = { project ->
                             pendingExportProject = project
                             val safeName = sanitizeFileName(project.name).ifBlank { "localrun-project" }
@@ -283,8 +324,20 @@ class MainActivity : ComponentActivity() {
                                 false
                             )
                         },
+                        onToggleLanShare = ::toggleLanShare,
                         onRunNpmInstall = ::runNpmInstall,
+                        onClearNodeModules = ::clearNodeModules,
                         onSendStdin = { text -> RunnerForegroundService.sendInput(text) },
+                        onRequestBatteryOptimizationExemption = ::requestBatteryOptimizationExemption,
+                        onToggleAutoStartOnBoot = { enabled ->
+                            autoStartOnBootPreference = enabled
+                            saveBooleanPref(KEY_AUTO_START_BOOT, enabled)
+                            showToast(
+                                if (enabled) "Auto-Start saat HP menyala diaktifkan."
+                                else "Auto-Start saat HP menyala dinonaktifkan.",
+                                false
+                            )
+                        },
                         onCopyLogs = { text ->
                             if (text.isNotBlank()) {
                                 copyToClipboard("LocalRun Log", text)
@@ -313,6 +366,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         notificationPermissionGranted = hasNotificationPermission()
+        isIgnoringBatteryOptimizations = checkIgnoringBatteryOptimizations()
     }
 
     private fun applySystemBarAppearance(dark: Boolean) {
@@ -356,7 +410,9 @@ class MainActivity : ComponentActivity() {
     private fun startProject(project: LocalProject) {
         val enableWakeLock = wakeLockPreference
         val enableAutoRestart = autoRestartPreference
+        val bindLan = lanSharePreference
         markProjectLastRun(project.id)
+        saveStringPref(KEY_LAST_BOOT_PROJECT_ID, project.id)
 
         when (project.kind) {
             ProjectKind.STATIC_WEB -> {
@@ -370,7 +426,8 @@ class MainActivity : ComponentActivity() {
                         port = project.port,
                         projectId = project.id,
                         projectName = project.name,
-                        enableWakeLock = enableWakeLock
+                        enableWakeLock = enableWakeLock,
+                        bindLan = bindLan
                     )
                 } else {
                     RunnerForegroundService.startWebServer(
@@ -379,7 +436,8 @@ class MainActivity : ComponentActivity() {
                         port = project.port,
                         projectId = project.id,
                         projectName = project.name,
-                        enableWakeLock = enableWakeLock
+                        enableWakeLock = enableWakeLock,
+                        bindLan = bindLan
                     )
                 }
                 RunnerForegroundService.emitLog(
@@ -447,13 +505,15 @@ class MainActivity : ComponentActivity() {
                 val canonicalRoot = runCatching { File(project.rootDir).canonicalPath }
                     .getOrDefault(project.rootDir)
                 markProjectLastRun(project.id)
+                saveStringPref(KEY_LAST_BOOT_PROJECT_ID, project.id)
                 RunnerForegroundService.restartWebServer(
                     context = this,
                     rootDir = canonicalRoot,
                     port = project.port,
                     projectId = project.id,
                     projectName = project.name,
-                    enableWakeLock = wakeLockPreference
+                    enableWakeLock = wakeLockPreference,
+                    bindLan = lanSharePreference
                 )
                 RunnerForegroundService.emitLog(
                     RunnerForegroundService.LogSource.SYSTEM,
@@ -697,13 +757,14 @@ class MainActivity : ComponentActivity() {
 
         val parsedArgs = parseNpmInstallArgs(rawCommand.trim())
         if (parsedArgs == null) {
-            val msg = "Format perintah: npm install atau npm install <nama-paket>"
+            val msg = "Format perintah: npm install, npm ls --depth=0, npm update, atau npm uninstall <paket>"
             RunnerForegroundService.emitLog(RunnerForegroundService.LogSource.STDERR, msg)
             showToast(msg, true)
             return
         }
 
-        val args = appendSafeNpmInstallFlags(parsedArgs)
+        val isInstallOrUpdate = parsedArgs.firstOrNull() in setOf("install", "update")
+        val args = if (isInstallOrUpdate) appendSafeNpmInstallFlags(parsedArgs) else parsedArgs
 
         lifecycleScope.launch {
             val (nodeBinary, npmCli) = withContext(Dispatchers.IO) {
@@ -713,7 +774,7 @@ class MainActivity : ComponentActivity() {
                     ensureNodeAndNpmRuntimeReady()
                     npm = locateNpmCliScript()
                 }
-                if (node != null && npm != null) {
+                if (node != null && npm != null && isInstallOrUpdate) {
                     patchPackageJsonForAndroid(active.rootDir, args)
                 }
                 node to npm
@@ -969,8 +1030,14 @@ class MainActivity : ComponentActivity() {
 
         return when {
             tokens[0].equals("npm", ignoreCase = true) && tokens.size >= 2 -> {
-                val sub = tokens[1].lowercase()
-                if (sub == "install" || sub == "i") listOf("install") + tokens.drop(2) else null
+                val sub = tokens[1].lowercase(Locale.US)
+                when (sub) {
+                    "install", "i" -> listOf("install") + tokens.drop(2)
+                    "ls", "list" -> listOf("ls") + tokens.drop(2)
+                    "update", "up" -> listOf("update") + tokens.drop(2)
+                    "uninstall", "rm", "remove" -> listOf("uninstall") + tokens.drop(2)
+                    else -> null
+                }
             }
 
             tokens[0].equals("install", ignoreCase = true) ||
@@ -1582,6 +1649,8 @@ class MainActivity : ComponentActivity() {
         isDarkTheme = prefs.getBoolean(KEY_DARK_THEME, true)
         wakeLockPreference = prefs.getBoolean(KEY_WAKELOCK, false)
         autoRestartPreference = prefs.getBoolean(KEY_AUTO_RESTART, false)
+        lanSharePreference = prefs.getBoolean(KEY_LAN_SHARE, false)
+        autoStartOnBootPreference = prefs.getBoolean(KEY_AUTO_START_BOOT, false)
     }
 
     private fun saveBooleanPref(key: String, value: Boolean) {
@@ -1589,6 +1658,519 @@ class MainActivity : ComponentActivity() {
             .edit()
             .putBoolean(key, value)
             .apply()
+    }
+
+    private fun saveStringPref(key: String, value: String) {
+        getSharedPreferences(PREFS_APP, Context.MODE_PRIVATE)
+            .edit()
+            .putString(key, value)
+            .apply()
+    }
+
+    private fun toggleLanShare(enabled: Boolean) {
+        lanSharePreference = enabled
+        saveBooleanPref(KEY_LAN_SHARE, enabled)
+        val state = RunnerForegroundService.state.value
+        val activeWeb = projects.firstOrNull { it.id == state.webProjectId }
+            ?: projects.firstOrNull { it.id == selectedProjectId && it.kind.isWeb }
+        if (state.webServerRunning && activeWeb != null) {
+            restartProject(activeWeb)
+            showToast(
+                if (enabled) "Mode LAN (0.0.0.0) diaktifkan & server di-restart."
+                else "Mode Lokal (127.0.0.1) diaktifkan & server di-restart.",
+                false
+            )
+        } else {
+            showToast(
+                if (enabled) "Mode LAN (0.0.0.0) aktif saat web dijalankan."
+                else "Mode Lokal (127.0.0.1) dipilih.",
+                false
+            )
+        }
+    }
+
+    private fun copyLanUrl(port: Int) {
+        val ip = RunnerForegroundService.state.value.lanIpAddress
+            ?: RunnerForegroundService.resolveLocalLanIp()
+        if (ip.isNullOrBlank()) {
+            showToast("IP Wi-Fi/LAN belum terdeteksi. Pastikan terhubung ke Wi-Fi atau Hotspot.", true)
+            return
+        }
+        val url = "http://$ip:$port"
+        copyToClipboard("LocalRun LAN URL", url)
+        showToast("URL LAN disalin: $url", false)
+    }
+
+    private fun checkIgnoringBatteryOptimizations(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun requestBatteryOptimizationExemption() {
+        try {
+            val intent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        } catch (_: Throwable) {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+            }.onFailure {
+                showToast("Buka Pengaturan > Baterai untuk menonaktifkan pembatasan aplikasi.", true)
+            }
+        }
+    }
+
+    private fun inspectNpmProject(project: LocalProject?): NpmProjectSummary {
+        if (project == null || project.kind.isWeb) return NpmProjectSummary()
+        val root = File(project.rootDir)
+        if (!root.isDirectory) return NpmProjectSummary()
+        val pkgFile = File(root, "package.json")
+        val hasPkg = pkgFile.isFile
+        var depCount = 0
+        if (hasPkg) {
+            runCatching {
+                val json = JSONObject(pkgFile.readText(Charsets.UTF_8))
+                depCount += json.optJSONObject("dependencies")?.length() ?: 0
+                depCount += json.optJSONObject("devDependencies")?.length() ?: 0
+            }
+        }
+        val nodeModules = File(root, "node_modules")
+        return NpmProjectSummary(
+            hasPackageJson = hasPkg,
+            dependencyCount = depCount,
+            hasNodeModules = nodeModules.isDirectory
+        )
+    }
+
+    private fun clearNodeModules(project: LocalProject) {
+        lifecycleScope.launch {
+            val removed = withContext(Dispatchers.IO) {
+                val target = File(project.rootDir, "node_modules")
+                if (target.exists()) target.deleteRecursively() else false
+            }
+            npmProjectSummary = withContext(Dispatchers.IO) { inspectNpmProject(project) }
+            if (removed) {
+                RunnerForegroundService.emitLog(
+                    RunnerForegroundService.LogSource.SYSTEM,
+                    "Folder node_modules pada \"${project.name}\" berhasil dihapus."
+                )
+                showToast("node_modules dihapus. Jalankan npm install untuk memasang ulang.", false)
+            } else {
+                showToast("Folder node_modules tidak ditemukan.", false)
+            }
+        }
+    }
+
+    private fun openFileManager(project: LocalProject) {
+        loadFileManagerDir(project, project.rootDir)
+    }
+
+    private fun navigateFileManagerDir(dirPath: String) {
+        val current = fileManagerState ?: return
+        loadFileManagerDir(current.project, dirPath)
+    }
+
+    private fun loadFileManagerDir(project: LocalProject, targetDirPath: String) {
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val rootCanonical = File(project.rootDir).canonicalFile
+                val dir = File(targetDirPath).canonicalFile
+                val rootPrefix = rootCanonical.path + File.separator
+                val safeDir = if (dir == rootCanonical || dir.path.startsWith(rootPrefix)) dir else rootCanonical
+                val children = safeDir.listFiles().orEmpty()
+                    .sortedWith(compareBy<File>({ !it.isDirectory }, { it.name.lowercase(Locale.US) }))
+                    .map { child ->
+                        val rel = if (child == rootCanonical) "." else {
+                            child.path.removePrefix(rootPrefix)
+                        }
+                        ProjectFileItem(
+                            name = child.name,
+                            relativePath = rel,
+                            absolutePath = child.absolutePath,
+                            isDirectory = child.isDirectory,
+                            sizeBytes = if (child.isDirectory) 0L else child.length()
+                        )
+                    }
+                val hasSession = WA_SESSION_DIR_NAMES.any { File(rootCanonical, it).exists() }
+                Triple(safeDir.absolutePath, children, hasSession)
+            }
+            fileManagerState = FileManagerState(
+                project = project,
+                currentDir = result.first,
+                items = result.second,
+                editingFile = null,
+                editingContent = "",
+                isLoading = false,
+                hasWaSessionDir = result.third
+            )
+        }
+    }
+
+    private fun openFileInManager(item: ProjectFileItem) {
+        val current = fileManagerState ?: return
+        if (item.isDirectory) {
+            navigateFileManagerDir(item.absolutePath)
+            return
+        }
+        val ext = File(item.name).extension.lowercase(Locale.US)
+        if (ext !in EDITABLE_TEXT_EXTENSIONS && !item.name.startsWith(".env", ignoreCase = true)) {
+            showToast("Format file .$ext tidak didukung untuk edit teks langsung.", true)
+            return
+        }
+        if (item.sizeBytes > 512L * 1024L) {
+            showToast("File terlalu besar (>512 KB) untuk editor internal.", true)
+            return
+        }
+        fileManagerState = current.copy(isLoading = true)
+        lifecycleScope.launch {
+            val content = withContext(Dispatchers.IO) {
+                runCatching { File(item.absolutePath).readText(Charsets.UTF_8) }.getOrNull()
+            }
+            if (content == null) {
+                fileManagerState = fileManagerState?.copy(isLoading = false)
+                showToast("Gagal membaca file ${item.name}.", true)
+            } else {
+                fileManagerState = fileManagerState?.copy(
+                    editingFile = item,
+                    editingContent = content,
+                    isLoading = false
+                )
+            }
+        }
+    }
+
+    private fun saveFileInManager() {
+        val current = fileManagerState ?: return
+        val editing = current.editingFile ?: return
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rootCanonical = File(current.project.rootDir).canonicalFile
+                    val target = File(editing.absolutePath).canonicalFile
+                    val rootPrefix = rootCanonical.path + File.separator
+                    if (!target.path.startsWith(rootPrefix) && target != rootCanonical) {
+                        throw SecurityException("Path berada di luar folder proyek.")
+                    }
+                    target.writeText(current.editingContent, Charsets.UTF_8)
+                    target.name
+                }
+            }
+            result.onSuccess { name ->
+                showToast("$name disimpan.", false)
+                loadFileManagerDir(current.project, current.currentDir)
+                if (current.project.id == selectedProjectId) {
+                    npmProjectSummary = withContext(Dispatchers.IO) { inspectNpmProject(current.project) }
+                }
+            }.onFailure { err ->
+                showToast("Gagal menyimpan: ${err.message}", true)
+            }
+        }
+    }
+
+    private fun deleteFileInManager(item: ProjectFileItem) {
+        val current = fileManagerState ?: return
+        lifecycleScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val rootCanonical = File(current.project.rootDir).canonicalFile
+                    val target = File(item.absolutePath).canonicalFile
+                    val rootPrefix = rootCanonical.path + File.separator
+                    if (!target.path.startsWith(rootPrefix) || target == rootCanonical) {
+                        throw SecurityException("Tidak bisa menghapus folder root proyek.")
+                    }
+                    target.deleteRecursively()
+                }.getOrDefault(false)
+            }
+            if (ok) {
+                showToast("${item.name} dihapus.", false)
+                loadFileManagerDir(current.project, current.currentDir)
+                if (current.project.id == selectedProjectId) {
+                    npmProjectSummary = withContext(Dispatchers.IO) { inspectNpmProject(current.project) }
+                }
+            } else {
+                showToast("Gagal menghapus ${item.name}.", true)
+            }
+        }
+    }
+
+    private fun resetWaSession(project: LocalProject) {
+        lifecycleScope.launch {
+            val deletedNames = withContext(Dispatchers.IO) {
+                val root = File(project.rootDir)
+                val removed = mutableListOf<String>()
+                for (name in WA_SESSION_DIR_NAMES) {
+                    val candidate = File(root, name)
+                    if (candidate.exists() && candidate.deleteRecursively()) {
+                        removed.add(name)
+                    }
+                }
+                removed
+            }
+            if (deletedNames.isNotEmpty()) {
+                val joined = deletedNames.joinToString(", ")
+                RunnerForegroundService.emitLog(
+                    RunnerForegroundService.LogSource.SYSTEM,
+                    "Sesi WA pada \"${project.name}\" di-reset ($joined dihapus)."
+                )
+                showToast("Sesi WA di-reset ($joined dihapus).", false)
+                fileManagerState?.let { if (it.project.id == project.id) loadFileManagerDir(project, it.currentDir) }
+            } else {
+                showToast("Folder sesi WA tidak ditemukan di proyek ini.", false)
+            }
+        }
+    }
+
+    private fun setProjectEntryPoint(project: LocalProject, item: ProjectFileItem) {
+        if (item.isDirectory) return
+        val updated = projects.map { p ->
+            if (p.id == project.id) p.copy(entryFile = item.absolutePath) else p
+        }
+        projects = updated
+        saveProjectsToStorage(updated)
+        fileManagerState = fileManagerState?.let { state ->
+            if (state.project.id == project.id) {
+                state.copy(project = state.project.copy(entryFile = item.absolutePath))
+            } else {
+                state
+            }
+        }
+        RunnerForegroundService.emitLog(
+            RunnerForegroundService.LogSource.SYSTEM,
+            "Entry point \"${project.name}\" diubah ke ${item.relativePath}"
+        )
+        showToast("Entry point diubah ke ${item.name}.", false)
+    }
+
+    private fun createProjectFromTemplate(template: StarterTemplate) {
+        lifecycleScope.launch {
+            val created = withContext(Dispatchers.IO) {
+                runCatching {
+                    val projectId = UUID.randomUUID().toString()
+                    val slug = template.id.replace('_', '-')
+                    val destDir = File(filesDir, "projects/${slug}-${System.currentTimeMillis().toString().takeLast(6)}")
+                    destDir.mkdirs()
+
+                    val entryPath: String
+                    val port: Int
+                    val runtime: RuntimeKind
+
+                    when (template) {
+                        StarterTemplate.STATIC_WEB -> {
+                            port = LocalProject.DEFAULT_WEB_PORT
+                            runtime = RuntimeKind.STATIC
+                            val htmlFile = File(destDir, "index.html")
+                            htmlFile.writeText(
+                                """
+                                <!DOCTYPE html>
+                                <html lang="id">
+                                <head>
+                                  <meta charset="UTF-8" />
+                                  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+                                  <title>LocalRun Starter Web</title>
+                                  <link rel="stylesheet" href="style.css" />
+                                </head>
+                                <body>
+                                  <main class="card">
+                                    <span class="badge">LOCALRUN</span>
+                                    <h1>Website Statis Siap!</h1>
+                                    <p>Edit file <code>index.html</code> dan <code>style.css</code> langsung lewat menu Kelola File.</p>
+                                    <button id="pingBtn">Tes Interaksi JS</button>
+                                    <p id="status"></p>
+                                  </main>
+                                  <script src="app.js"></script>
+                                </body>
+                                </html>
+                                """.trimIndent() + "\n",
+                                Charsets.UTF_8
+                            )
+                            File(destDir, "style.css").writeText(
+                                """
+                                body { font-family: system-ui, sans-serif; background: #111210; color: #f2f2ef; display: flex; min-height: 100vh; align-items: center; justify-content: center; margin: 0; padding: 16px; }
+                                .card { max-width: 420px; background: #1b1c19; border: 1px solid #2a2b27; border-radius: 12px; padding: 24px; }
+                                .badge { font-family: monospace; font-size: 11px; letter-spacing: 0.08em; padding: 4px 8px; border: 1px solid #3a3c36; border-radius: 6px; color: #9a9b95; }
+                                button { margin-top: 12px; padding: 10px 14px; border-radius: 8px; border: 1px solid #3a3c36; background: #232420; color: #f2f2ef; font-weight: 600; cursor: pointer; }
+                                """.trimIndent() + "\n",
+                                Charsets.UTF_8
+                            )
+                            File(destDir, "app.js").writeText(
+                                """
+                                document.getElementById("pingBtn").addEventListener("click", () => {
+                                  document.getElementById("status").textContent = "JS aktif pada " + new Date().toLocaleTimeString();
+                                });
+                                """.trimIndent() + "\n",
+                                Charsets.UTF_8
+                            )
+                            entryPath = htmlFile.absolutePath
+                        }
+
+                        StarterTemplate.NODE_API -> {
+                            port = LocalProject.DEFAULT_BOT_PORT
+                            runtime = RuntimeKind.NODE
+                            val serverFile = File(destDir, "server.js")
+                            serverFile.writeText(
+                                """
+                                const http = require("node:http");
+                                const port = Number(process.env.PORT || 3000);
+                                const server = http.createServer((req, res) => {
+                                  res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+                                  res.end(JSON.stringify({
+                                    ok: true,
+                                    app: "LocalRun Node API",
+                                    path: req.url,
+                                    time: new Date().toISOString()
+                                  }, null, 2));
+                                });
+                                server.listen(port, "0.0.0.0", () => {
+                                  console.log("HTTP API aktif di http://127.0.0.1:" + port);
+                                });
+                                """.trimIndent() + "\n",
+                                Charsets.UTF_8
+                            )
+                            File(destDir, "package.json").writeText(
+                                """
+                                {
+                                  "name": "localrun-node-api",
+                                  "version": "1.0.0",
+                                  "private": true,
+                                  "main": "server.js"
+                                }
+                                """.trimIndent() + "\n",
+                                Charsets.UTF_8
+                            )
+                            entryPath = serverFile.absolutePath
+                        }
+
+                        StarterTemplate.WA_BOT -> {
+                            port = LocalProject.DEFAULT_BOT_PORT
+                            runtime = RuntimeKind.NODE
+                            val indexFile = File(destDir, "index.js")
+                            indexFile.writeText(
+                                """
+                                const readline = require("node:readline");
+                                const { default: makeWASocket, useMultiFileAuthState, DisconnectReason } = require("@whiskeysockets/baileys");
+
+                                const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+                                const ask = (q) => new Promise((resolve) => rl.question(q, resolve));
+
+                                async function startBot() {
+                                  const { state, saveCreds } = await useMultiFileAuthState("auth_info_baileys");
+                                  const sock = makeWASocket({ auth: state, printQRInTerminal: false });
+
+                                  if (!sock.authState.creds.registered) {
+                                    const phone = (await ask("Masukkan nomor WA (contoh 628123456789): ")).replace(/[^0-9]/g, "");
+                                    const code = await sock.requestPairingCode(phone);
+                                    console.log("Pairing Code:", code);
+                                  }
+
+                                  sock.ev.on("creds.update", saveCreds);
+                                  sock.ev.on("connection.update", ({ connection, lastDisconnect }) => {
+                                    if (connection === "open") console.log("Bot WA terhubung!");
+                                    if (connection === "close") {
+                                      const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
+                                      if (shouldReconnect) startBot();
+                                    }
+                                  });
+                                  sock.ev.on("messages.upsert", async ({ messages }) => {
+                                    const msg = messages[0];
+                                    if (!msg?.message || msg.key.fromMe) return;
+                                    const text = msg.message.conversation || msg.message.extendedTextMessage?.text || "";
+                                    if (text.trim().toLowerCase() === "!ping") {
+                                      await sock.sendMessage(msg.key.remoteJid, { text: "Pong dari LocalRun!" });
+                                    }
+                                  });
+                                }
+
+                                startBot().catch((err) => { console.error(err); process.exit(1); });
+                                """.trimIndent() + "\n",
+                                Charsets.UTF_8
+                            )
+                            File(destDir, "package.json").writeText(
+                                """
+                                {
+                                  "name": "localrun-wa-bot",
+                                  "version": "1.0.0",
+                                  "private": true,
+                                  "main": "index.js",
+                                  "dependencies": {
+                                    "@whiskeysockets/baileys": "^6.7.9"
+                                  },
+                                  "overrides": {
+                                    "libsignal": "$LIBSIGNAL_TARBALL_URL"
+                                  }
+                                }
+                                """.trimIndent() + "\n",
+                                Charsets.UTF_8
+                            )
+                            entryPath = indexFile.absolutePath
+                        }
+
+                        StarterTemplate.TELEGRAM_BOT -> {
+                            port = LocalProject.DEFAULT_BOT_PORT
+                            runtime = RuntimeKind.NODE
+                            val indexFile = File(destDir, "index.js")
+                            indexFile.writeText(
+                                """
+                                const { Telegraf } = require("telegraf");
+                                const token = process.env.BOT_TOKEN;
+                                if (!token) {
+                                  console.error("BOT_TOKEN belum diisi di file .env");
+                                  process.exit(1);
+                                }
+                                const bot = new Telegraf(token);
+                                bot.start((ctx) => ctx.reply("Halo! Bot Telegram aktif di LocalRun."));
+                                bot.command("ping", (ctx) => ctx.reply("Pong!"));
+                                bot.launch().then(() => console.log("Bot Telegram berjalan..."));
+                                process.once("SIGINT", () => bot.stop("SIGINT"));
+                                process.once("SIGTERM", () => bot.stop("SIGTERM"));
+                                """.trimIndent() + "\n",
+                                Charsets.UTF_8
+                            )
+                            File(destDir, ".env").writeText("BOT_TOKEN=ISI_TOKEN_BOT_TELEGRAM_DISINI\n", Charsets.UTF_8)
+                            File(destDir, "package.json").writeText(
+                                """
+                                {
+                                  "name": "localrun-telegram-bot",
+                                  "version": "1.0.0",
+                                  "private": true,
+                                  "main": "index.js",
+                                  "dependencies": {
+                                    "telegraf": "^4.16.3"
+                                  }
+                                }
+                                """.trimIndent() + "\n",
+                                Charsets.UTF_8
+                            )
+                            entryPath = indexFile.absolutePath
+                        }
+                    }
+
+                    LocalProject(
+                        id = projectId,
+                        name = template.title,
+                        kind = template.projectKind,
+                        runtime = runtime,
+                        rootDir = destDir.absolutePath,
+                        entryFile = entryPath,
+                        port = port,
+                        sourceLabel = "Template: ${template.title}"
+                    )
+                }
+            }
+
+            created.onSuccess { project ->
+                val updated = listOf(project) + projects
+                projects = updated
+                selectedProjectId = project.id
+                saveProjectsToStorage(updated)
+                saveSelectedProjectId(project.id)
+                selectedTab = LocalRunTab.RUNNER
+                showToast("Proyek template \"${project.name}\" siap!", false)
+            }.onFailure { err ->
+                showToast("Gagal membuat template: ${err.message}", true)
+            }
+        }
     }
 
     private fun loadProjectsFromStorage() {
@@ -1720,6 +2302,22 @@ class MainActivity : ComponentActivity() {
         private const val KEY_DARK_THEME = "dark_theme_enabled"
         private const val KEY_WAKELOCK = "wakelock_enabled"
         private const val KEY_AUTO_RESTART = "auto_restart_enabled"
+        private const val KEY_LAN_SHARE = "lan_share_enabled"
+        private const val KEY_AUTO_START_BOOT = "auto_start_boot_enabled"
+        private const val KEY_LAST_BOOT_PROJECT_ID = "last_boot_project_id"
+
+        private val WA_SESSION_DIR_NAMES = listOf(
+            "session",
+            "sessions",
+            "auth_info_baileys",
+            "baileys_auth_info",
+            "auth_info"
+        )
+
+        private val EDITABLE_TEXT_EXTENSIONS = setOf(
+            "js", "mjs", "cjs", "ts", "json", "env",
+            "html", "htm", "css", "txt", "md", "yml", "yaml", "py", "sh", "xml", "svg"
+        )
 
         private const val LIBSIGNAL_TARBALL_URL =
             "https://codeload.github.com/whiskeysockets/libsignal-node/tar.gz/refs/heads/master"
