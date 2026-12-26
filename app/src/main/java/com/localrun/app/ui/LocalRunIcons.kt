@@ -143,6 +143,13 @@ object LocalRunIcons {
         }
     }
 
+    val Send: ImageVector by lazy {
+        strokeIcon("Send") {
+            moveTo(21f, 3f); lineTo(10f, 14f)
+            moveTo(21f, 3f); lineTo(14.5f, 21f); lineTo(10f, 14f); lineTo(3f, 9.5f); close()
+        }
+    }
+
     private fun strokeIcon(
         name: String,
         pathData: androidx.compose.ui.graphics.vector.PathBuilder.() -> Unit

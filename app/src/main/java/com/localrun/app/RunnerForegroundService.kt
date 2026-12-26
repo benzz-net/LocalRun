@@ -36,11 +36,15 @@ import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -69,7 +73,8 @@ class RunnerForegroundService : Service() {
     enum class LogSource {
         STDOUT,
         STDERR,
-        SYSTEM
+        SYSTEM,
+        STDIN
     }
 
     data class LogEntry(
@@ -128,6 +133,7 @@ class RunnerForegroundService : Service() {
     )
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val stdinExecutor = Executors.newSingleThreadExecutor()
     private val webServerMutex = Mutex()
     private val pendingWebStartCount = AtomicInteger(0)
     private val isStoppingAll = AtomicBoolean(false)
@@ -145,6 +151,7 @@ class RunnerForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         createNotificationChannel()
         ensureHistoryLoaded(applicationContext)
         closeDanglingRunningHistory(applicationContext)
@@ -398,12 +405,16 @@ class RunnerForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         cancelAutoRestart(null)
         stopResourceMonitor()
         releaseWakeLock()
         finishActiveBotHistory(HostingStatus.STOPPED)
         finishActiveWebHistory(HostingStatus.STOPPED)
         processRunner?.forceKillSync()
+        stdinExecutor.shutdownNow()
         if (_state.value.webServerRunning) {
             RustBridge.stopWebServerResult()
         }
@@ -703,6 +714,37 @@ class RunnerForegroundService : Service() {
         }
 
         emitLog(source, line, matchedError)
+    }
+
+    private fun sendInputInternal(text: String) {
+        val runner = processRunner
+        if (runner == null || !runner.isRunning() || !_state.value.botRunning) {
+            emitLog(
+                LogSource.SYSTEM,
+                "Gagal mengirim input: tidak ada proses Node.js/Python yang sedang berjalan."
+            )
+            return
+        }
+
+        val sanitizedText = text.replace("\r\n", "\n").replace("\r", "\n")
+        runCatching {
+            stdinExecutor.execute {
+                val result = runner.sendInput(sanitizedText)
+                result.onSuccess {
+                    emitLog(LogSource.STDIN, sanitizedText)
+                }.onFailure { error ->
+                    emitLog(
+                        LogSource.STDERR,
+                        error.message ?: "Gagal mengirim input ke proses."
+                    )
+                }
+            }
+        }.onFailure { error ->
+            emitLog(
+                LogSource.STDERR,
+                "Gagal menjadwalkan input stdin: ${error.message ?: error::class.simpleName}"
+            )
+        }
     }
 
     private fun startResourceMonitor() {
@@ -1120,8 +1162,10 @@ class RunnerForegroundService : Service() {
         private val onExit: (exitCode: Int, requestedStop: Boolean) -> Unit
     ) {
         private val lock = Any()
+        private val stdinWriteLock = Any()
         private var process: Process? = null
         private var processPid: Long? = null
+        private var stdinWriter: BufferedWriter? = null
         private var stdoutJob: Job? = null
         private var stderrJob: Job? = null
         private var watchJob: Job? = null
@@ -1137,6 +1181,48 @@ class RunnerForegroundService : Service() {
         fun currentPid(): Long? {
             synchronized(lock) {
                 return processPid
+            }
+        }
+
+        fun sendInput(text: String): Result<Unit> {
+            val targetProcess: Process
+            val writer: BufferedWriter
+            synchronized(lock) {
+                val proc = process
+                val currentWriter = stdinWriter
+                if (proc == null || !isProcessAlive(proc) || currentWriter == null) {
+                    return Result.failure(
+                        IllegalStateException("Tidak ada proses aktif atau stream stdin sudah tertutup.")
+                    )
+                }
+                targetProcess = proc
+                writer = currentWriter
+            }
+
+            return synchronized(stdinWriteLock) {
+                if (!isProcessAlive(targetProcess)) {
+                    return@synchronized Result.failure(
+                        IllegalStateException("Proses sudah berhenti sebelum input sempat dikirim.")
+                    )
+                }
+                try {
+                    writer.write(text)
+                    writer.write("\n")
+                    writer.flush()
+                    Result.success(Unit)
+                } catch (error: IOException) {
+                    Result.failure(
+                        IllegalStateException(
+                            "Gagal menulis ke stdin (stream tertutup atau proses berhenti): ${error.message ?: "IOException"}"
+                        )
+                    )
+                } catch (error: Throwable) {
+                    Result.failure(
+                        IllegalStateException(
+                            "Gagal mengirim input ke stdin: ${error.message ?: error::class.simpleName}"
+                        )
+                    )
+                }
             }
         }
 
@@ -1285,6 +1371,9 @@ class RunnerForegroundService : Service() {
 
                 process = startedProcess
                 processPid = extractPidSafely(startedProcess)
+                stdinWriter = runCatching {
+                    BufferedWriter(OutputStreamWriter(startedProcess.outputStream, Charsets.UTF_8))
+                }.getOrNull()
                 stdoutJob = scope.launch {
                     readStreamLoop(startedProcess.inputStream, LogSource.STDOUT)
                 }
@@ -1304,15 +1393,21 @@ class RunnerForegroundService : Service() {
                     stderrJob?.join()
 
                     val wasRequested = stopRequested.get()
+                    val writerToClose: BufferedWriter?
                     synchronized(lock) {
                         if (process === startedProcess) {
                             process = null
                             processPid = null
+                            writerToClose = stdinWriter
+                            stdinWriter = null
                             stdoutJob = null
                             stderrJob = null
                             watchJob = null
+                        } else {
+                            writerToClose = null
                         }
                     }
+                    closeStdinWriterSafely(writerToClose)
                     onExit(exitCode, wasRequested)
                 }
 
@@ -1322,20 +1417,28 @@ class RunnerForegroundService : Service() {
 
         suspend fun stopGracefully(timeoutMillis: Long = 3_000L) {
             val targetProcess: Process?
+            val writerToClose: BufferedWriter?
             val currentWatch: Job?
             synchronized(lock) {
                 stopRequested.set(true)
                 targetProcess = process
+                writerToClose = stdinWriter
+                stdinWriter = null
                 currentWatch = watchJob
             }
 
             if (targetProcess == null) {
+                closeStdinWriterSafely(writerToClose)
                 return
             }
 
-            try {
-                targetProcess.outputStream.close()
-            } catch (_: Throwable) {
+            if (writerToClose != null) {
+                closeStdinWriterSafely(writerToClose)
+            } else {
+                try {
+                    targetProcess.outputStream.close()
+                } catch (_: Throwable) {
+                }
             }
 
             targetProcess.destroy()
@@ -1356,9 +1459,12 @@ class RunnerForegroundService : Service() {
 
         fun forceKillSync() {
             val targetProcess: Process?
+            val writerToClose: BufferedWriter?
             synchronized(lock) {
                 stopRequested.set(true)
                 targetProcess = process
+                writerToClose = stdinWriter
+                stdinWriter = null
                 process = null
                 processPid = null
                 stdoutJob?.cancel()
@@ -1374,6 +1480,17 @@ class RunnerForegroundService : Service() {
                     targetProcess.destroyForcibly()
                 } catch (_: Throwable) {
                 }
+            }
+            closeStdinWriterSafely(writerToClose)
+        }
+
+        private fun closeStdinWriterSafely(writer: BufferedWriter?) {
+            if (writer == null) {
+                return
+            }
+            try {
+                writer.close()
+            } catch (_: Throwable) {
             }
         }
 
@@ -1480,7 +1597,22 @@ class RunnerForegroundService : Service() {
         val hostingHistory: StateFlow<List<HostingHistoryEntry>> = _hostingHistory.asStateFlow()
 
         @Volatile
+        private var activeInstance: RunnerForegroundService? = null
+
+        @Volatile
         var onLogListener: ((LogEntry) -> Unit)? = null
+
+        fun sendInput(text: String) {
+            val service = activeInstance
+            if (service == null) {
+                emitLog(
+                    LogSource.SYSTEM,
+                    "Gagal mengirim input: layanan runner belum aktif."
+                )
+                return
+            }
+            service.sendInputInternal(text)
+        }
 
         fun emitLog(
             source: LogSource,

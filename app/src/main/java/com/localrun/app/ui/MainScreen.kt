@@ -168,6 +168,7 @@ data class MainUiCallbacks(
     val onToggleWakeLock: (Boolean) -> Unit,
     val onToggleAutoRestart: (Boolean) -> Unit,
     val onRunNpmInstall: (String) -> Unit,
+    val onSendStdin: (String) -> Unit,
     val onCopyLogs: (String) -> Unit,
     val onExportLogs: (String) -> Unit,
     val onClearLogs: () -> Unit
@@ -330,6 +331,7 @@ fun MainScreen(
                         onToggleWakeLock = callbacks.onToggleWakeLock,
                         onToggleAutoRestart = callbacks.onToggleAutoRestart,
                         onRunNpmInstall = callbacks.onRunNpmInstall,
+                        onSendStdin = callbacks.onSendStdin,
                         onCopyLogs = callbacks.onCopyLogs,
                         onExportLogs = callbacks.onExportLogs,
                         onClearLogs = callbacks.onClearLogs,
@@ -1480,6 +1482,7 @@ private fun RunnerTab(
     onToggleWakeLock: (Boolean) -> Unit,
     onToggleAutoRestart: (Boolean) -> Unit,
     onRunNpmInstall: (String) -> Unit,
+    onSendStdin: (String) -> Unit,
     onCopyLogs: (String) -> Unit,
     onExportLogs: (String) -> Unit,
     onClearLogs: () -> Unit,
@@ -1488,6 +1491,7 @@ private fun RunnerTab(
 ) {
     val extended = LocalRunThemeTokens.colors
     var npmCommand by rememberSaveable { mutableStateOf("npm install") }
+    var stdinInput by rememberSaveable { mutableStateOf("") }
     var previewEnabled by rememberSaveable { mutableStateOf(true) }
     var viewport by rememberSaveable { mutableStateOf(PreviewViewport.MOBILE) }
     var logFilter by rememberSaveable { mutableStateOf(LogFilter.ALL) }
@@ -1513,10 +1517,12 @@ private fun RunnerTab(
         when (logFilter) {
             LogFilter.ALL -> logs
             LogFilter.ERROR -> logs.filter { entry ->
-                entry.source == RunnerForegroundService.LogSource.STDERR ||
-                    entry.parsedError?.matched == true ||
-                    entry.rawText.contains("crash", ignoreCase = true) ||
-                    entry.rawText.contains("error", ignoreCase = true)
+                entry.source != RunnerForegroundService.LogSource.STDIN && (
+                    entry.source == RunnerForegroundService.LogSource.STDERR ||
+                        entry.parsedError?.matched == true ||
+                        entry.rawText.contains("crash", ignoreCase = true) ||
+                        entry.rawText.contains("error", ignoreCase = true)
+                    )
             }
         }
     }
@@ -2173,6 +2179,8 @@ private fun RunnerTab(
                                             extended.consoleStderr
                                         entry.source == RunnerForegroundService.LogSource.SYSTEM ->
                                             extended.consoleSystem
+                                        entry.source == RunnerForegroundService.LogSource.STDIN ->
+                                            extended.running
                                         else -> extended.consoleStdout
                                     }
                                     Text(
@@ -2186,6 +2194,91 @@ private fun RunnerTab(
                                     )
                                 }
                             }
+                        }
+                    }
+
+                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+
+                    val canSendStdin = runnerState.botRunning
+                    val submitStdin = {
+                        if (canSendStdin) {
+                            onSendStdin(stdinInput)
+                            stdinInput = ""
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = stdinInput,
+                            onValueChange = { stdinInput = it },
+                            enabled = canSendStdin,
+                            singleLine = true,
+                            placeholder = {
+                                Text(
+                                    text = "Kirim input ke console (stdin)...",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = extended.textTertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            textStyle = MaterialTheme.typography.labelMedium.copy(
+                                color = if (canSendStdin) extended.textPrimary else extended.textTertiary
+                            ),
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(
+                                onSend = { submitStdin() }
+                            ),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = extended.borderStrong,
+                                unfocusedBorderColor = extended.border,
+                                disabledBorderColor = extended.border,
+                                cursorColor = extended.textPrimary,
+                                focusedContainerColor = extended.consoleBackground,
+                                unfocusedContainerColor = extended.consoleBackground,
+                                disabledContainerColor = extended.surfaceMuted,
+                                focusedTextColor = extended.textPrimary,
+                                unfocusedTextColor = extended.textPrimary,
+                                disabledTextColor = extended.textTertiary
+                            ),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        Button(
+                            onClick = submitStdin,
+                            enabled = canSendStdin,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                if (canSendStdin) extended.borderStrong else extended.border
+                            ),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = extended.surfaceElevated,
+                                contentColor = extended.textPrimary,
+                                disabledContainerColor = extended.surfaceMuted,
+                                disabledContentColor = extended.textTertiary
+                            )
+                        ) {
+                            Icon(
+                                imageVector = LocalRunIcons.Send,
+                                contentDescription = "Kirim",
+                                tint = if (canSendStdin) extended.textPrimary else extended.textTertiary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Send",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (canSendStdin) extended.textPrimary else extended.textTertiary
+                            )
                         }
                     }
                 }
@@ -3264,8 +3357,13 @@ private fun formatLogLine(entry: RunnerForegroundService.LogEntry): String {
         RunnerForegroundService.LogSource.STDOUT -> "OUT"
         RunnerForegroundService.LogSource.STDERR -> "ERR"
         RunnerForegroundService.LogSource.SYSTEM -> "SYS"
+        RunnerForegroundService.LogSource.STDIN -> "INPUT"
     }
-    return "[$time] [$tag] ${entry.rawText}"
+    return if (entry.source == RunnerForegroundService.LogSource.STDIN) {
+        "[$time] [$tag] > ${entry.rawText}"
+    } else {
+        "[$time] [$tag] ${entry.rawText}"
+    }
 }
 
 private fun formatRelativeTimestamp(timestampMillis: Long): String {

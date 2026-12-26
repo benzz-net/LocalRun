@@ -284,6 +284,7 @@ class MainActivity : ComponentActivity() {
                             )
                         },
                         onRunNpmInstall = ::runNpmInstall,
+                        onSendStdin = { text -> RunnerForegroundService.sendInput(text) },
                         onCopyLogs = { text ->
                             if (text.isNotBlank()) {
                                 copyToClipboard("LocalRun Log", text)
