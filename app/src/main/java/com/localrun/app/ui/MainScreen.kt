@@ -6,6 +6,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -55,13 +57,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
-import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -71,6 +69,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -85,7 +84,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -109,6 +110,8 @@ import com.localrun.app.RunnerForegroundService
 import com.localrun.app.RuntimeKind
 import com.localrun.app.RustBridge
 import com.localrun.app.StarterTemplate
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.haze
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -230,23 +233,181 @@ fun MainScreen(
     callbacks: MainUiCallbacks
 ) {
     val extended = LocalRunThemeTokens.colors
+    val density = LocalDensity.current
     val hasActiveError = runnerState.lastError != null
     val isAnyRunning = runnerState.webServerRunning || runnerState.botRunning
     var portDialogProject by remember { mutableStateOf<LocalProject?>(null) }
 
-    Scaffold(
-        containerColor = extended.background,
-        snackbarHost = {
-            SnackbarHost(hostState = snackbarHostState) { data ->
+    val bgHazeState = remember { HazeState() }
+    val contentHazeState = remember { HazeState() }
+    var topOverlayHeightDp by remember { mutableStateOf(96.dp) }
+    val bottomOverlayPadding = 104.dp
+
+    CompositionLocalProvider(
+        LocalBackgroundHazeState provides bgHazeState,
+        LocalContentHazeState provides contentHazeState
+    ) {
+        Box(modifier = Modifier.fillMaxSize()) {
+            // Layer 1 + 2: ambient gradient (sumber blur kartu) + konten scroll (sumber blur header & floating nav bar)
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .haze(state = contentHazeState)
+            ) {
+                GlassAmbientBackground(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .haze(state = bgHazeState)
+                )
+
+                Box(modifier = Modifier.fillMaxSize()) {
+                    when (selectedTab) {
+                        LocalRunTab.PROJECTS -> ProjectsTab(
+                            projects = projects,
+                            selectedProject = selectedProject,
+                            hostingHistory = hostingHistory,
+                            runnerState = runnerState,
+                            isImporting = isImporting,
+                            topContentPadding = topOverlayHeightDp,
+                            bottomContentPadding = bottomOverlayPadding,
+                            onImportWebsiteZip = callbacks.onImportWebsiteZip,
+                            onImportJsFile = callbacks.onImportJsFile,
+                            onImportWaBotZip = callbacks.onImportWaBotZip,
+                            onImportTelegramBotZip = callbacks.onImportTelegramBotZip,
+                            onCreateFromTemplate = callbacks.onCreateFromTemplate,
+                            onSelectProject = callbacks.onSelectProject,
+                            onOpenAndRunProject = callbacks.onOpenAndRunProject,
+                            onEditConfig = callbacks.onOpenConfigEditor,
+                            onOpenFileManager = callbacks.onOpenFileManager,
+                            onEditPort = { project -> portDialogProject = project },
+                            onOpenInBrowser = callbacks.onOpenInBrowser,
+                            onCopyUrl = callbacks.onCopyProjectUrl,
+                            onExportZip = callbacks.onExportProjectZip,
+                            onDeleteProject = callbacks.onDeleteProject,
+                            onClearHistory = callbacks.onClearHistory
+                        )
+
+                        LocalRunTab.RUNNER -> RunnerTab(
+                            selectedProject = selectedProject,
+                            runnerState = runnerState,
+                            logs = logs,
+                            npmSummary = npmProjectSummary,
+                            isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
+                            autoStartOnBoot = autoStartOnBoot,
+                            topContentPadding = topOverlayHeightDp,
+                            bottomContentPadding = bottomOverlayPadding,
+                            onStart = callbacks.onStartActive,
+                            onStop = callbacks.onStopActive,
+                            onRestart = callbacks.onRestartActive,
+                            onEditPort = { project -> portDialogProject = project },
+                            onOpenInBrowser = callbacks.onOpenInBrowser,
+                            onCopyUrl = callbacks.onCopyProjectUrl,
+                            onCopyLanUrl = callbacks.onCopyLanUrl,
+                            onCopyPairingCode = callbacks.onCopyPairingCode,
+                            onToggleWakeLock = callbacks.onToggleWakeLock,
+                            onToggleAutoRestart = callbacks.onToggleAutoRestart,
+                            onToggleLanShare = callbacks.onToggleLanShare,
+                            onRunNpmInstall = callbacks.onRunNpmInstall,
+                            onClearNodeModules = callbacks.onClearNodeModules,
+                            onSendStdin = callbacks.onSendStdin,
+                            onRequestBatteryOptimizationExemption = callbacks.onRequestBatteryOptimizationExemption,
+                            onToggleAutoStartOnBoot = callbacks.onToggleAutoStartOnBoot,
+                            onCopyLogs = callbacks.onCopyLogs,
+                            onExportLogs = callbacks.onExportLogs,
+                            onClearLogs = callbacks.onClearLogs,
+                            onOpenProjects = { onTabChange(LocalRunTab.PROJECTS) },
+                            onOpenErrorGuide = { onTabChange(LocalRunTab.ERROR_GUIDE) }
+                        )
+
+                        LocalRunTab.ERROR_GUIDE -> ErrorGuideTab(
+                            latestError = runnerState.lastError,
+                            logs = logs,
+                            topContentPadding = topOverlayHeightDp,
+                            bottomContentPadding = bottomOverlayPadding,
+                            onOpenRunner = { onTabChange(LocalRunTab.RUNNER) },
+                            onClearLogs = callbacks.onClearLogs
+                        )
+                    }
+                }
+            }
+
+            // Layer 3: Header Liquid Glass mengambang + banner izin/export
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .align(Alignment.TopCenter)
+                    .onSizeChanged { size ->
+                        val measured = with(density) { size.height.toDp() }
+                        if (measured > 0.dp) {
+                            topOverlayHeightDp = measured
+                        }
+                    }
+            ) {
+                EditorialTopBar(
+                    isRunning = isAnyRunning,
+                    runnerMode = runnerState.mode,
+                    rustEngineVersion = rustEngineVersion,
+                    rustLibraryLoaded = rustLibraryLoaded,
+                    isDarkTheme = isDarkTheme,
+                    onToggleTheme = callbacks.onToggleTheme
+                )
+
+                if (!notificationPermissionGranted) {
+                    NotificationPermissionStrip(
+                        onRequestClick = onRequestNotificationPermission
+                    )
+                }
+
+                if (isExporting) {
+                    GlassCard(
+                        shape = RoundedCornerShape(18.dp),
+                        useContentBlur = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = extended.textPrimary
+                            )
+                            Text(
+                                text = "Menyiapkan file backup ZIP...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extended.textSecondary
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Layer 4: Snackbar mengambang tepat di atas floating bottom navigation bar
+            SnackbarHost(
+                hostState = snackbarHostState,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 86.dp)
+            ) { data ->
                 Snackbar(
                     modifier = Modifier
-                        .padding(horizontal = 16.dp, vertical = 10.dp)
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
                         .border(
                             width = 1.dp,
-                            color = if (lastSnackbarIsError) extended.errorBorder else extended.borderStrong,
-                            shape = RoundedCornerShape(10.dp)
+                            brush = glassBorderBrush(
+                                isDark = extended.isDark,
+                                accentColor = if (lastSnackbarIsError) extended.error else null
+                            ),
+                            shape = RoundedCornerShape(18.dp)
                         ),
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(18.dp),
                     containerColor = if (lastSnackbarIsError) extended.errorSurface else extended.snackbarBg,
                     contentColor = if (lastSnackbarIsError) extended.error else extended.snackbarFg,
                     dismissAction = {
@@ -270,130 +431,18 @@ fun MainScreen(
                     )
                 }
             }
-        },
-        topBar = {
-            EditorialTopBar(
-                isRunning = isAnyRunning,
-                runnerMode = runnerState.mode,
-                rustEngineVersion = rustEngineVersion,
-                rustLibraryLoaded = rustLibraryLoaded,
-                isDarkTheme = isDarkTheme,
-                onToggleTheme = callbacks.onToggleTheme
-            )
-        },
-        bottomBar = {
+
+            // Layer 5: Floating Liquid Glass Bottom Navigation Bar
             LocalRunBottomNav(
                 selectedTab = selectedTab,
                 hasErrorBadge = hasActiveError,
                 isRunning = isAnyRunning,
-                onTabSelected = onTabChange
-            )
-        }
-    ) { innerPadding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .background(extended.background)
-        ) {
-            if (!notificationPermissionGranted) {
-                NotificationPermissionStrip(
-                    onRequestClick = onRequestNotificationPermission
-                )
-            }
-
-            if (isExporting) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(extended.surface)
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 2.dp,
-                        color = extended.textPrimary
-                    )
-                    Text(
-                        text = "Menyiapkan file backup ZIP...",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = extended.textSecondary
-                    )
-                }
-                HorizontalDivider(thickness = 1.dp, color = extended.border)
-            }
-
-            Box(
+                onTabSelected = onTabChange,
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            ) {
-                when (selectedTab) {
-                    LocalRunTab.PROJECTS -> ProjectsTab(
-                        projects = projects,
-                        selectedProject = selectedProject,
-                        hostingHistory = hostingHistory,
-                        runnerState = runnerState,
-                        isImporting = isImporting,
-                        onImportWebsiteZip = callbacks.onImportWebsiteZip,
-                        onImportJsFile = callbacks.onImportJsFile,
-                        onImportWaBotZip = callbacks.onImportWaBotZip,
-                        onImportTelegramBotZip = callbacks.onImportTelegramBotZip,
-                        onCreateFromTemplate = callbacks.onCreateFromTemplate,
-                        onSelectProject = callbacks.onSelectProject,
-                        onOpenAndRunProject = callbacks.onOpenAndRunProject,
-                        onEditConfig = callbacks.onOpenConfigEditor,
-                        onOpenFileManager = callbacks.onOpenFileManager,
-                        onEditPort = { project -> portDialogProject = project },
-                        onOpenInBrowser = callbacks.onOpenInBrowser,
-                        onCopyUrl = callbacks.onCopyProjectUrl,
-                        onExportZip = callbacks.onExportProjectZip,
-                        onDeleteProject = callbacks.onDeleteProject,
-                        onClearHistory = callbacks.onClearHistory
-                    )
-
-                    LocalRunTab.RUNNER -> RunnerTab(
-                        selectedProject = selectedProject,
-                        runnerState = runnerState,
-                        logs = logs,
-                        npmSummary = npmProjectSummary,
-                        isIgnoringBatteryOptimizations = isIgnoringBatteryOptimizations,
-                        autoStartOnBoot = autoStartOnBoot,
-                        onStart = callbacks.onStartActive,
-                        onStop = callbacks.onStopActive,
-                        onRestart = callbacks.onRestartActive,
-                        onEditPort = { project -> portDialogProject = project },
-                        onOpenInBrowser = callbacks.onOpenInBrowser,
-                        onCopyUrl = callbacks.onCopyProjectUrl,
-                        onCopyLanUrl = callbacks.onCopyLanUrl,
-                        onCopyPairingCode = callbacks.onCopyPairingCode,
-                        onToggleWakeLock = callbacks.onToggleWakeLock,
-                        onToggleAutoRestart = callbacks.onToggleAutoRestart,
-                        onToggleLanShare = callbacks.onToggleLanShare,
-                        onRunNpmInstall = callbacks.onRunNpmInstall,
-                        onClearNodeModules = callbacks.onClearNodeModules,
-                        onSendStdin = callbacks.onSendStdin,
-                        onRequestBatteryOptimizationExemption = callbacks.onRequestBatteryOptimizationExemption,
-                        onToggleAutoStartOnBoot = callbacks.onToggleAutoStartOnBoot,
-                        onCopyLogs = callbacks.onCopyLogs,
-                        onExportLogs = callbacks.onExportLogs,
-                        onClearLogs = callbacks.onClearLogs,
-                        onOpenProjects = { onTabChange(LocalRunTab.PROJECTS) },
-                        onOpenErrorGuide = { onTabChange(LocalRunTab.ERROR_GUIDE) }
-                    )
-
-                    LocalRunTab.ERROR_GUIDE -> ErrorGuideTab(
-                        latestError = runnerState.lastError,
-                        logs = logs,
-                        onOpenRunner = { onTabChange(LocalRunTab.RUNNER) },
-                        onClearLogs = callbacks.onClearLogs
-                    )
-                }
-            }
-
-            HorizontalDivider(thickness = 1.dp, color = extended.border)
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 12.dp)
+            )
         }
     }
 
@@ -445,80 +494,81 @@ private fun EditorialTopBar(
     onToggleTheme: () -> Unit
 ) {
     val extended = LocalRunThemeTokens.colors
-    Surface(
-        color = extended.background,
+    GlassBar(
+        shape = RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp),
+        blurRadius = 22.dp,
+        shadowElevation = 6.dp,
+        useContentBlur = true,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .statusBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "LocalRun",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = extended.textPrimary
-                    )
-                    Spacer(modifier = Modifier.height(1.dp))
-                    Text(
-                        text = if (rustLibraryLoaded) {
-                            "OFFLINE PANEL • RUST CORE v$rustEngineVersion"
-                        } else {
-                            "OFFLINE PANEL • CORE BELUM DIMUAT"
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = extended.textTertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(extended.surface)
-                            .border(1.dp, extended.border, RoundedCornerShape(8.dp))
-                            .clickable(onClick = onToggleTheme),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = if (isDarkTheme) LocalRunIcons.Sun else LocalRunIcons.Moon,
-                            contentDescription = if (isDarkTheme) {
-                                "Ganti ke Light Mode"
-                            } else {
-                                "Ganti ke Dark Mode"
-                            },
-                            tint = extended.textPrimary,
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-
-                    StatusPill(
-                        label = when (runnerMode) {
-                            RunnerForegroundService.RunnerMode.WEB_SERVER -> "WEB AKTIF"
-                            RunnerForegroundService.RunnerMode.NODE_BOT -> "BOT AKTIF"
-                            RunnerForegroundService.RunnerMode.BOTH -> "DUAL AKTIF"
-                            RunnerForegroundService.RunnerMode.IDLE -> "IDLE"
-                        },
-                        isActive = isRunning,
-                        isError = false
-                    )
-                }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "LocalRun",
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = extended.textPrimary
+                )
+                Spacer(modifier = Modifier.height(1.dp))
+                Text(
+                    text = if (rustLibraryLoaded) {
+                        "OFFLINE PANEL • RUST CORE v$rustEngineVersion"
+                    } else {
+                        "OFFLINE PANEL • CORE BELUM DIMUAT"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = extended.textTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
-            HorizontalDivider(thickness = 1.dp, color = extended.border)
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(extended.surfaceElevated)
+                        .border(
+                            width = 1.dp,
+                            brush = glassBorderBrush(isDark = extended.isDark),
+                            shape = CircleShape
+                        )
+                        .clickable(onClick = onToggleTheme),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (isDarkTheme) LocalRunIcons.Sun else LocalRunIcons.Moon,
+                        contentDescription = if (isDarkTheme) {
+                            "Ganti ke Light Mode"
+                        } else {
+                            "Ganti ke Dark Mode"
+                        },
+                        tint = extended.textPrimary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+
+                StatusPill(
+                    label = when (runnerMode) {
+                        RunnerForegroundService.RunnerMode.WEB_SERVER -> "WEB AKTIF"
+                        RunnerForegroundService.RunnerMode.NODE_BOT -> "BOT AKTIF"
+                        RunnerForegroundService.RunnerMode.BOTH -> "DUAL AKTIF"
+                        RunnerForegroundService.RunnerMode.IDLE -> "IDLE"
+                    },
+                    isActive = isRunning,
+                    isError = false
+                )
+            }
         }
     }
 }
@@ -528,29 +578,69 @@ private fun LocalRunBottomNav(
     selectedTab: LocalRunTab,
     hasErrorBadge: Boolean,
     isRunning: Boolean,
-    onTabSelected: (LocalRunTab) -> Unit
+    onTabSelected: (LocalRunTab) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val extended = LocalRunThemeTokens.colors
-    NavigationBar(
-        containerColor = extended.surface,
-        tonalElevation = 0.dp
+    GlassBar(
+        shape = RoundedCornerShape(30.dp),
+        blurRadius = 28.dp,
+        shadowElevation = 18.dp,
+        useContentBlur = true,
+        contentPadding = PaddingValues(6.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .height(64.dp)
     ) {
-        LocalRunTab.entries.forEach { tab ->
-            val selected = tab == selectedTab
-            NavigationBarItem(
-                selected = selected,
-                onClick = { onTabSelected(tab) },
-                icon = {
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            LocalRunTab.entries.forEach { tab ->
+                val selected = tab == selectedTab
+                val pillColor by animateColorAsState(
+                    targetValue = if (selected) extended.navIndicator else Color.Transparent,
+                    label = "navPillColor"
+                )
+                val fgColor by animateColorAsState(
+                    targetValue = if (selected) extended.textPrimary else extended.textSecondary,
+                    label = "navFgColor"
+                )
+                val itemShape = RoundedCornerShape(24.dp)
+                val iconVector = when (tab) {
+                    LocalRunTab.PROJECTS -> Icons.Default.List
+                    LocalRunTab.RUNNER -> LocalRunIcons.Terminal
+                    LocalRunTab.ERROR_GUIDE -> Icons.Default.Warning
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxSize()
+                        .clip(itemShape)
+                        .background(pillColor)
+                        .then(
+                            if (selected) {
+                                Modifier.border(
+                                    width = 1.dp,
+                                    brush = glassBorderBrush(isDark = extended.isDark),
+                                    shape = itemShape
+                                )
+                            } else {
+                                Modifier
+                            }
+                        )
+                        .clickable { onTabSelected(tab) },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
                     Box {
-                        val iconVector = when (tab) {
-                            LocalRunTab.PROJECTS -> Icons.Default.List
-                            LocalRunTab.RUNNER -> LocalRunIcons.Terminal
-                            LocalRunTab.ERROR_GUIDE -> Icons.Default.Warning
-                        }
                         Icon(
                             imageVector = iconVector,
                             contentDescription = tab.title,
-                            modifier = Modifier.size(20.dp)
+                            tint = fgColor,
+                            modifier = Modifier.size(19.dp)
                         )
                         if (tab == LocalRunTab.ERROR_GUIDE && hasErrorBadge) {
                             Box(
@@ -570,23 +660,16 @@ private fun LocalRunBottomNav(
                             )
                         }
                     }
-                },
-                label = {
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
                         text = tab.title,
                         style = MaterialTheme.typography.labelSmall,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                        color = fgColor,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         maxLines = 1
                     )
-                },
-                colors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = extended.textPrimary,
-                    selectedTextColor = extended.textPrimary,
-                    unselectedIconColor = extended.textTertiary,
-                    unselectedTextColor = extended.textTertiary,
-                    indicatorColor = extended.navIndicator
-                )
-            )
+                }
+            }
         }
     }
 }
@@ -594,44 +677,51 @@ private fun LocalRunBottomNav(
 @Composable
 private fun NotificationPermissionStrip(onRequestClick: () -> Unit) {
     val extended = LocalRunThemeTokens.colors
-    Row(
+    GlassCard(
+        shape = RoundedCornerShape(18.dp),
+        tintColor = extended.warningSurface.copy(alpha = if (extended.isDark) 0.62f else 0.78f),
+        borderAccent = extended.warning,
+        blurRadius = 20.dp,
+        useContentBlur = true,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 8.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(extended.warningSurface)
-            .border(1.dp, extended.warningBorder, RoundedCornerShape(8.dp))
-            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = 16.dp, vertical = 6.dp)
     ) {
         Row(
-            modifier = Modifier.weight(1f),
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Icon(
-                imageVector = Icons.Default.Info,
-                contentDescription = null,
-                tint = extended.warning,
-                modifier = Modifier.size(16.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-                text = "Aktifkan izin notifikasi agar tombol Stop tampil di status bar.",
-                style = MaterialTheme.typography.bodySmall,
-                color = extended.textPrimary
-            )
-        }
-        Spacer(modifier = Modifier.width(6.dp))
-        TextButton(
-            onClick = onRequestClick,
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
-        ) {
-            Text(
-                text = "Izinkan",
-                style = MaterialTheme.typography.labelLarge,
-                color = extended.warning
-            )
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Info,
+                    contentDescription = null,
+                    tint = extended.warning,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Aktifkan izin notifikasi agar tombol Stop tampil di status bar.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = extended.textPrimary
+                )
+            }
+            Spacer(modifier = Modifier.width(6.dp))
+            TextButton(
+                onClick = onRequestClick,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+            ) {
+                Text(
+                    text = "Izinkan",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = extended.warning
+                )
+            }
         }
     }
 }
@@ -643,6 +733,8 @@ private fun ProjectsTab(
     hostingHistory: List<HostingHistoryEntry>,
     runnerState: RunnerForegroundService.RunnerState,
     isImporting: Boolean,
+    topContentPadding: Dp,
+    bottomContentPadding: Dp,
     onImportWebsiteZip: () -> Unit,
     onImportJsFile: () -> Unit,
     onImportWaBotZip: () -> Unit,
@@ -664,12 +756,16 @@ private fun ProjectsTab(
     var pendingDelete by remember { mutableStateOf<LocalProject?>(null) }
     var showClearHistoryDialog by remember { mutableStateOf(false) }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(top = topContentPadding)
+    ) {
         // Sub-tab switch kecil: Proyek | Histori
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -710,7 +806,12 @@ private fun ProjectsTab(
         if (subTab == ProjectsSubTab.PROJECTS) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 20.dp),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 10.dp,
+                    bottom = bottomContentPadding
+                ),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 item {
@@ -722,10 +823,9 @@ private fun ProjectsTab(
                 }
 
                 item {
-                    Surface(
-                        color = extended.surface,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, extended.border),
+                    val dividerColor = if (extended.isDark) Color.White.copy(alpha = 0.08f) else extended.border
+                    GlassCard(
+                        shape = RoundedCornerShape(24.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -739,7 +839,7 @@ private fun ProjectsTab(
                                 enabled = !isImporting,
                                 onClick = onImportWebsiteZip
                             )
-                            HorizontalDivider(thickness = 1.dp, color = extended.border)
+                            HorizontalDivider(thickness = 1.dp, color = dividerColor)
                             ImportActionRow(
                                 badge = ProjectKind.JS_SCRIPT.badge,
                                 title = "Upload Script .js",
@@ -747,7 +847,7 @@ private fun ProjectsTab(
                                 enabled = !isImporting,
                                 onClick = onImportJsFile
                             )
-                            HorizontalDivider(thickness = 1.dp, color = extended.border)
+                            HorizontalDivider(thickness = 1.dp, color = dividerColor)
                             ImportActionRow(
                                 badge = ProjectKind.WA_BOT.badge,
                                 title = "Upload ZIP Bot WhatsApp",
@@ -755,7 +855,7 @@ private fun ProjectsTab(
                                 enabled = !isImporting,
                                 onClick = onImportWaBotZip
                             )
-                            HorizontalDivider(thickness = 1.dp, color = extended.border)
+                            HorizontalDivider(thickness = 1.dp, color = dividerColor)
                             ImportActionRow(
                                 badge = ProjectKind.TELEGRAM_BOT.badge,
                                 title = "Upload ZIP Bot Telegram",
@@ -765,7 +865,7 @@ private fun ProjectsTab(
                             )
 
                             if (isImporting) {
-                                HorizontalDivider(thickness = 1.dp, color = extended.border)
+                                HorizontalDivider(thickness = 1.dp, color = dividerColor)
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -797,10 +897,9 @@ private fun ProjectsTab(
                 }
 
                 item {
-                    Surface(
-                        color = extended.surface,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, extended.border),
+                    val dividerColor = if (extended.isDark) Color.White.copy(alpha = 0.08f) else extended.border
+                    GlassCard(
+                        shape = RoundedCornerShape(24.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
@@ -809,7 +908,7 @@ private fun ProjectsTab(
                         ) {
                             StarterTemplate.entries.forEachIndexed { idx, template ->
                                 if (idx > 0) {
-                                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+                                    HorizontalDivider(thickness = 1.dp, color = dividerColor)
                                 }
                                 ImportActionRow(
                                     badge = template.badge,
@@ -884,6 +983,7 @@ private fun ProjectsTab(
         } else {
             HostingHistoryView(
                 history = hostingHistory,
+                bottomContentPadding = bottomContentPadding,
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -986,7 +1086,7 @@ private fun ImportActionRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(14.dp))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1044,19 +1144,24 @@ private fun ProjectCard(
     val extended = LocalRunThemeTokens.colors
     var menuExpanded by remember { mutableStateOf(false) }
 
-    val cardBorder = when {
-        isRunning -> extended.runningBorder
-        isSelected -> extended.borderStrong
-        else -> extended.border
+    val dividerColor = if (extended.isDark) Color.White.copy(alpha = 0.08f) else extended.border
+    val borderAccent = when {
+        isRunning -> extended.running
+        isSelected -> extended.textPrimary.copy(alpha = 0.38f)
+        else -> null
+    }
+    val cardTint = if (isRunning) {
+        if (extended.isDark) Color(0x9418221B) else Color(0xB8F1F8F3)
+    } else {
+        null
     }
 
-    Surface(
-        color = extended.surface,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, cardBorder),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onSelect)
+    GlassCard(
+        shape = RoundedCornerShape(24.dp),
+        tintColor = cardTint,
+        borderAccent = borderAccent,
+        onClick = onSelect,
+        modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -1108,7 +1213,11 @@ private fun ProjectCard(
                         onDismissRequest = { menuExpanded = false },
                         modifier = Modifier
                             .background(extended.surface)
-                            .border(1.dp, extended.borderStrong, RoundedCornerShape(8.dp))
+                            .border(
+                                width = 1.dp,
+                                brush = glassBorderBrush(isDark = extended.isDark),
+                                shape = RoundedCornerShape(16.dp)
+                            )
                     ) {
                         DropdownMenuItem(
                             text = {
@@ -1238,7 +1347,7 @@ private fun ProjectCard(
                                 onExportZip()
                             }
                         )
-                        HorizontalDivider(thickness = 1.dp, color = extended.border)
+                        HorizontalDivider(thickness = 1.dp, color = dividerColor)
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -1305,7 +1414,7 @@ private fun ProjectCard(
                 ) {
                     OutlinedButton(
                         onClick = onOpenInBrowser,
-                        shape = RoundedCornerShape(7.dp),
+                        shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, extended.borderStrong),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -1331,7 +1440,7 @@ private fun ProjectCard(
 
                     OutlinedButton(
                         onClick = onCopyUrl,
-                        shape = RoundedCornerShape(7.dp),
+                        shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, extended.borderStrong),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -1357,7 +1466,7 @@ private fun ProjectCard(
                 }
             }
 
-            HorizontalDivider(thickness = 1.dp, color = extended.border)
+            HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1392,7 +1501,7 @@ private fun ProjectCard(
                 ) {
                     OutlinedButton(
                         onClick = onEditConfig,
-                        shape = RoundedCornerShape(7.dp),
+                        shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, extended.border),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -1415,7 +1524,7 @@ private fun ProjectCard(
 
                     Button(
                         onClick = onOpenAndRun,
-                        shape = RoundedCornerShape(7.dp),
+                        shape = RoundedCornerShape(12.dp),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = extended.textPrimary,
@@ -1444,13 +1553,17 @@ private fun ProjectCard(
 @Composable
 private fun HostingHistoryView(
     history: List<HostingHistoryEntry>,
+    bottomContentPadding: Dp,
     modifier: Modifier = Modifier
 ) {
-    val extended = LocalRunThemeTokens.colors
-
     LazyColumn(
         modifier = modifier,
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 20.dp),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = 10.dp,
+            bottom = bottomContentPadding
+        ),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
@@ -1479,6 +1592,7 @@ private fun HostingHistoryView(
 @Composable
 private fun HostingHistoryCard(entry: HostingHistoryEntry) {
     val extended = LocalRunThemeTokens.colors
+    val dividerColor = if (extended.isDark) Color.White.copy(alpha = 0.08f) else extended.border
     val statusColor = when (entry.status) {
         HostingStatus.RUNNING -> extended.running
         HostingStatus.COMPLETED -> extended.running
@@ -1504,10 +1618,13 @@ private fun HostingHistoryCard(entry: HostingHistoryEntry) {
         entry.durationMillis / 1_000L
     }
 
-    Surface(
-        color = extended.surface,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, extended.border),
+    GlassCard(
+        shape = RoundedCornerShape(24.dp),
+        borderAccent = when (entry.status) {
+            HostingStatus.RUNNING -> extended.running.copy(alpha = 0.7f)
+            HostingStatus.ERROR -> extended.error.copy(alpha = 0.7f)
+            else -> null
+        },
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -1549,7 +1666,7 @@ private fun HostingHistoryCard(entry: HostingHistoryEntry) {
                 )
             }
 
-            HorizontalDivider(thickness = 1.dp, color = extended.border)
+            HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -1597,6 +1714,8 @@ private fun RunnerTab(
     npmSummary: NpmProjectSummary,
     isIgnoringBatteryOptimizations: Boolean,
     autoStartOnBoot: Boolean,
+    topContentPadding: Dp,
+    bottomContentPadding: Dp,
     onStart: () -> Unit,
     onStop: () -> Unit,
     onRestart: () -> Unit,
@@ -1620,6 +1739,7 @@ private fun RunnerTab(
     onOpenErrorGuide: () -> Unit
 ) {
     val extended = LocalRunThemeTokens.colors
+    val dividerColor = if (extended.isDark) Color.White.copy(alpha = 0.08f) else extended.border
     var npmCommand by rememberSaveable { mutableStateOf("npm install") }
     var stdinInput by rememberSaveable { mutableStateOf("") }
     var previewEnabled by rememberSaveable { mutableStateOf(true) }
@@ -1667,7 +1787,12 @@ private fun RunnerTab(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = topContentPadding + 10.dp,
+            bottom = bottomContentPadding
+        ),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         if (selectedProject == null) {
@@ -1680,7 +1805,7 @@ private fun RunnerTab(
             item {
                 Button(
                     onClick = onOpenProjects,
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = extended.textPrimary,
                         contentColor = extended.textOnAccent
@@ -1710,13 +1835,9 @@ private fun RunnerTab(
 
         // Active project card & lifecycle controls
         item {
-            Surface(
-                color = extended.surface,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(
-                    1.dp,
-                    if (isActiveRunning) extended.runningBorder else extended.border
-                ),
+            GlassCard(
+                shape = RoundedCornerShape(24.dp),
+                borderAccent = if (isActiveRunning) extended.running else null,
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -1772,7 +1893,7 @@ private fun RunnerTab(
                         Button(
                             onClick = onStart,
                             enabled = !isActiveRunning,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(14.dp),
                             contentPadding = PaddingValues(vertical = 10.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = extended.running,
@@ -1794,7 +1915,7 @@ private fun RunnerTab(
                         OutlinedButton(
                             onClick = onStop,
                             enabled = isActiveRunning || runnerState.autoRestartCountdownSec != null,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(14.dp),
                             contentPadding = PaddingValues(vertical = 10.dp),
                             border = BorderStroke(
                                 1.dp,
@@ -1821,7 +1942,7 @@ private fun RunnerTab(
 
                         OutlinedButton(
                             onClick = onRestart,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(14.dp),
                             contentPadding = PaddingValues(vertical = 10.dp),
                             border = BorderStroke(1.dp, extended.borderStrong),
                             colors = ButtonDefaults.outlinedButtonColors(
@@ -1839,7 +1960,7 @@ private fun RunnerTab(
                         }
                     }
 
-                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+                    HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
                     // WakeLock toggle
                     RunnerSettingToggleRow(
@@ -1853,7 +1974,7 @@ private fun RunnerTab(
                         onCheckedChange = onToggleWakeLock
                     )
 
-                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+                    HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
                     // Auto-Restart jika Crash toggle
                     RunnerSettingToggleRow(
@@ -1870,7 +1991,7 @@ private fun RunnerTab(
                     )
 
                     if (isSelectedWeb) {
-                        HorizontalDivider(thickness = 1.dp, color = extended.border)
+                        HorizontalDivider(thickness = 1.dp, color = dividerColor)
                         RunnerSettingToggleRow(
                             title = "Bagikan ke Wi-Fi (LAN 0.0.0.0)",
                             subtitle = if (runnerState.webBindLan) {
@@ -1912,7 +2033,7 @@ private fun RunnerTab(
                             }
                         }
                     } else if (runnerState.botRunning && runnerState.lanIpAddress != null && selectedProject != null) {
-                        HorizontalDivider(thickness = 1.dp, color = extended.border)
+                        HorizontalDivider(thickness = 1.dp, color = dividerColor)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -1937,7 +2058,7 @@ private fun RunnerTab(
                         }
                     }
 
-                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+                    HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
                     RunnerSettingToggleRow(
                         title = "Auto-Start saat HP Boot",
@@ -1950,7 +2071,7 @@ private fun RunnerTab(
                         onCheckedChange = onToggleAutoStartOnBoot
                     )
 
-                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+                    HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1979,7 +2100,7 @@ private fun RunnerTab(
                         if (!isIgnoringBatteryOptimizations) {
                             OutlinedButton(
                                 onClick = onRequestBatteryOptimizationExemption,
-                                shape = RoundedCornerShape(8.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, extended.warningBorder),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                             ) {
@@ -1998,52 +2119,54 @@ private fun RunnerTab(
         // Shortcut banner if latest error exists
         runnerState.lastError?.let { error ->
             item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(extended.errorSurface)
-                        .border(1.dp, extended.errorBorder, RoundedCornerShape(10.dp))
-                        .clickable(onClick = onOpenErrorGuide)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                GlassCard(
+                    shape = RoundedCornerShape(20.dp),
+                    tintColor = extended.errorSurface.copy(alpha = if (extended.isDark) 0.62f else 0.78f),
+                    borderAccent = extended.error,
+                    onClick = onOpenErrorGuide,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Warning,
-                        contentDescription = null,
-                        tint = extended.error,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = null,
+                            tint = extended.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = error.title ?: "Error terdeteksi",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = extended.error
+                            )
+                            Text(
+                                text = error.summary ?: "Ketuk untuk melihat panduan perbaikan di Error Guide.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = extended.textPrimary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         Text(
-                            text = error.title ?: "Error terdeteksi",
-                            style = MaterialTheme.typography.titleSmall,
+                            text = "Lihat →",
+                            style = MaterialTheme.typography.labelSmall,
                             color = extended.error
                         )
-                        Text(
-                            text = error.summary ?: "Ketuk untuk melihat panduan perbaikan di Error Guide.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = extended.textPrimary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
-                    Text(
-                        text = "Lihat →",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = extended.error
-                    )
                 }
             }
         }
 
         // npm install command input
         item {
-            Surface(
-                color = extended.surface,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, extended.border),
+            GlassCard(
+                shape = RoundedCornerShape(24.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
@@ -2101,7 +2224,7 @@ private fun RunnerTab(
                                 focusedContainerColor = extended.consoleBackground,
                                 unfocusedContainerColor = extended.consoleBackground
                             ),
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.weight(1f)
                         )
 
@@ -2109,7 +2232,7 @@ private fun RunnerTab(
                         Button(
                             onClick = { onRunNpmInstall(npmCommand.trim()) },
                             enabled = canRunNpm,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(14.dp),
                             border = BorderStroke(
                                 1.dp,
                                 if (canRunNpm) extended.borderStrong else extended.border
@@ -2205,6 +2328,7 @@ private fun RunnerTab(
                                 showConfirmDeleteNodeModules = false
                                 onClearNodeModules(selectedProject)
                             },
+                            shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = extended.error,
                                 contentColor = extended.textOnAccent
@@ -2225,10 +2349,8 @@ private fun RunnerTab(
         // WebView Preview (khusus mode website statis)
         if (isSelectedWeb) {
             item {
-                Surface(
-                    color = extended.surface,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, extended.border),
+                GlassCard(
+                    shape = RoundedCornerShape(24.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -2291,17 +2413,17 @@ private fun RunnerTab(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(320.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .border(1.dp, extended.borderStrong, RoundedCornerShape(8.dp))
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .border(1.dp, extended.borderStrong, RoundedCornerShape(16.dp))
                             )
                         } else {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(110.dp)
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(RoundedCornerShape(16.dp))
                                     .background(extended.consoleBackground)
-                                    .border(1.dp, extended.border, RoundedCornerShape(8.dp))
+                                    .border(1.dp, extended.border, RoundedCornerShape(16.dp))
                                     .padding(16.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -2320,7 +2442,7 @@ private fun RunnerTab(
                         ) {
                             OutlinedButton(
                                 onClick = { onOpenInBrowser(selectedProject) },
-                                shape = RoundedCornerShape(7.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, extended.borderStrong),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = extended.textPrimary),
@@ -2338,7 +2460,7 @@ private fun RunnerTab(
                             }
                             OutlinedButton(
                                 onClick = { onCopyUrl(selectedProject) },
-                                shape = RoundedCornerShape(7.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, extended.borderStrong),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = extended.textPrimary),
@@ -2362,10 +2484,8 @@ private fun RunnerTab(
 
         // Live Log Terminal dengan filter Semua | Error, Copy Log, Export .txt, Clear
         item {
-            Surface(
-                color = extended.surface,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, extended.border),
+            GlassCard(
+                shape = RoundedCornerShape(24.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
@@ -2401,7 +2521,7 @@ private fun RunnerTab(
                         )
                     }
 
-                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+                    HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
                     val combinedFilteredText = remember(filteredLogs) {
                         filteredLogs.joinToString("\n") { formatLogLine(it) }
@@ -2507,7 +2627,7 @@ private fun RunnerTab(
                             }
                             OutlinedButton(
                                 onClick = { onCopyPairingCode(pairingCode) },
-                                shape = RoundedCornerShape(7.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(1.dp, extended.runningBorder),
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                             ) {
@@ -2527,7 +2647,7 @@ private fun RunnerTab(
                         }
                     }
 
-                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+                    HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
                     Box(
                         modifier = Modifier
@@ -2584,7 +2704,7 @@ private fun RunnerTab(
                         }
                     }
 
-                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+                    HorizontalDivider(thickness = 1.dp, color = dividerColor)
 
                     val canSendStdin = runnerState.botRunning
                     val submitStdin = {
@@ -2597,7 +2717,7 @@ private fun RunnerTab(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -2634,14 +2754,14 @@ private fun RunnerTab(
                                 unfocusedTextColor = extended.textPrimary,
                                 disabledTextColor = extended.textTertiary
                             ),
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.weight(1f)
                         )
 
                         Button(
                             onClick = submitStdin,
                             enabled = canSendStdin,
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(14.dp),
                             border = BorderStroke(
                                 1.dp,
                                 if (canSendStdin) extended.borderStrong else extended.border
@@ -2683,16 +2803,15 @@ private fun ResourceMonitorBar(
     onPortClick: () -> Unit
 ) {
     val extended = LocalRunThemeTokens.colors
-    Surface(
-        color = extended.surface,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, extended.border),
+    val dividerColor = if (extended.isDark) Color.White.copy(alpha = 0.09f) else extended.border
+    GlassCard(
+        shape = RoundedCornerShape(22.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -2705,7 +2824,7 @@ private fun ResourceMonitorBar(
                 modifier = Modifier
                     .width(1.dp)
                     .height(26.dp)
-                    .background(extended.border)
+                    .background(dividerColor)
             )
             MetricCell(
                 label = if (childRamMb > 0) "RAM TOTAL" else "RAM APP",
@@ -2718,12 +2837,12 @@ private fun ResourceMonitorBar(
                 modifier = Modifier
                     .width(1.dp)
                     .height(26.dp)
-                    .background(extended.border)
+                    .background(dividerColor)
             )
             Column(
                 modifier = Modifier
                     .weight(0.95f)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(8.dp))
                     .clickable(onClick = onPortClick)
                     .padding(start = 12.dp),
                 horizontalAlignment = Alignment.Start
@@ -2821,8 +2940,8 @@ private fun ConfigEditorDialog(
     ) {
         Surface(
             color = extended.surface,
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, extended.borderStrong),
+            shape = RoundedCornerShape(28.dp),
+            border = BorderStroke(1.dp, glassBorderBrush(isDark = extended.isDark)),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 24.dp)
@@ -3001,8 +3120,8 @@ private fun FileManagerDialog(
     ) {
         Surface(
             color = extended.surface,
-            shape = RoundedCornerShape(12.dp),
-            border = BorderStroke(1.dp, extended.borderStrong),
+            shape = RoundedCornerShape(28.dp),
+            border = BorderStroke(1.dp, glassBorderBrush(isDark = extended.isDark)),
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 24.dp)
@@ -3442,11 +3561,18 @@ private fun <T> SegmentedSwitch(
     compact: Boolean = false
 ) {
     val extended = LocalRunThemeTokens.colors
+    val outerShape = RoundedCornerShape(18.dp)
+    val innerShape = RoundedCornerShape(14.dp)
+    val containerColor = if (extended.isDark) {
+        Color(0x801B1D1F)
+    } else {
+        Color(0x99FFFFFF)
+    }
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(extended.surface)
-            .border(1.dp, extended.border, RoundedCornerShape(8.dp))
+            .clip(outerShape)
+            .background(containerColor)
+            .border(1.dp, glassBorderBrush(isDark = extended.isDark), outerShape)
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
@@ -3454,12 +3580,12 @@ private fun <T> SegmentedSwitch(
             val isSelected = item == selected
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(innerShape)
                     .background(if (isSelected) extended.textPrimary else Color.Transparent)
                     .clickable { onSelect(item) }
                     .padding(
-                        horizontal = if (compact) 10.dp else 14.dp,
-                        vertical = if (compact) 4.dp else 6.dp
+                        horizontal = if (compact) 11.dp else 14.dp,
+                        vertical = if (compact) 5.dp else 7.dp
                     ),
                 contentAlignment = Alignment.Center
             ) {
@@ -3482,17 +3608,23 @@ private fun ViewportToggleChip(
     onClick: () -> Unit
 ) {
     val extended = LocalRunThemeTokens.colors
+    val chipShape = CircleShape
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(if (selected) extended.textPrimary else extended.surfaceElevated)
+            .clip(chipShape)
+            .background(
+                if (selected) extended.textPrimary else extended.surfaceElevated
+            )
             .border(
                 width = 1.dp,
-                color = if (selected) extended.textPrimary else extended.border,
-                shape = RoundedCornerShape(6.dp)
+                brush = glassBorderBrush(
+                    isDark = extended.isDark,
+                    accentColor = if (selected) extended.textPrimary else null
+                ),
+                shape = chipShape
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp)
+            .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         Text(
             text = label,
@@ -3593,6 +3725,8 @@ private fun applyViewport(
 private fun ErrorGuideTab(
     latestError: RustBridge.ParsedNodeError?,
     logs: List<RunnerForegroundService.LogEntry>,
+    topContentPadding: Dp,
+    bottomContentPadding: Dp,
     onOpenRunner: () -> Unit,
     onClearLogs: () -> Unit
 ) {
@@ -3607,7 +3741,12 @@ private fun ErrorGuideTab(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = topContentPadding + 10.dp,
+            bottom = bottomContentPadding
+        ),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
@@ -3628,7 +3767,7 @@ private fun ErrorGuideTab(
             item {
                 OutlinedButton(
                     onClick = onOpenRunner,
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(14.dp),
                     border = BorderStroke(1.dp, extended.borderStrong),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = extended.textPrimary),
                     modifier = Modifier.fillMaxWidth()
@@ -3649,7 +3788,7 @@ private fun ErrorGuideTab(
                 ) {
                     Button(
                         onClick = onOpenRunner,
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = extended.textPrimary,
                             contentColor = extended.textOnAccent
@@ -3660,7 +3799,7 @@ private fun ErrorGuideTab(
                     }
                     OutlinedButton(
                         onClick = onClearLogs,
-                        shape = RoundedCornerShape(8.dp),
+                        shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, extended.borderStrong),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = extended.textSecondary),
                         modifier = Modifier.weight(1f)
@@ -3701,21 +3840,21 @@ private fun ErrorDetailCard(
     val extended = LocalRunThemeTokens.colors
     val isWarning = error.severity.equals("warning", ignoreCase = true)
     val accent = if (isWarning) extended.warning else extended.error
-    val bg = when {
-        highlighted && isWarning -> extended.warningSurface
-        highlighted -> extended.errorSurface
-        else -> extended.surface
+    val tint = when {
+        highlighted && isWarning -> extended.warningSurface.copy(alpha = if (extended.isDark) 0.62f else 0.78f)
+        highlighted -> extended.errorSurface.copy(alpha = if (extended.isDark) 0.62f else 0.78f)
+        else -> null
     }
-    val border = when {
+    val borderColor = when {
         highlighted && isWarning -> extended.warningBorder
         highlighted -> extended.errorBorder
         else -> extended.border
     }
 
-    Surface(
-        color = bg,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, border),
+    GlassCard(
+        shape = RoundedCornerShape(24.dp),
+        tintColor = tint,
+        borderAccent = if (highlighted) accent else null,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -3730,8 +3869,8 @@ private fun ErrorDetailCard(
                 MonoBadge(
                     text = error.code ?: "RUNTIME_ERROR",
                     tint = accent,
-                    bg = extended.background,
-                    border = border
+                    bg = extended.background.copy(alpha = if (extended.isDark) 0.72f else 0.84f),
+                    border = borderColor
                 )
                 if (highlighted) {
                     Text(
@@ -3763,9 +3902,9 @@ private fun ErrorDetailCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(12.dp))
                         .background(extended.consoleBackground)
-                        .border(1.dp, extended.border, RoundedCornerShape(6.dp))
+                        .border(1.dp, extended.border, RoundedCornerShape(12.dp))
                         .padding(horizontal = 10.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
@@ -3799,7 +3938,10 @@ private fun ErrorDetailCard(
             }
 
             if (!error.suggestion.isNullOrBlank()) {
-                HorizontalDivider(thickness = 1.dp, color = border)
+                HorizontalDivider(
+                    thickness = 1.dp,
+                    color = if (highlighted) borderColor else if (extended.isDark) Color.White.copy(alpha = 0.08f) else extended.border
+                )
                 Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                     Text(
                         text = "SARAN PERBAIKAN",
@@ -3824,9 +3966,9 @@ private fun ErrorDetailCard(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(RoundedCornerShape(12.dp))
                             .background(extended.consoleBackground)
-                            .border(1.dp, extended.border, RoundedCornerShape(6.dp))
+                            .border(1.dp, extended.border, RoundedCornerShape(12.dp))
                             .padding(10.dp)
                     ) {
                         Text(
@@ -3847,6 +3989,7 @@ private fun ErrorDetailCard(
 @Composable
 private fun SupportedPatternsReferenceCard() {
     val extended = LocalRunThemeTokens.colors
+    val dividerColor = if (extended.isDark) Color.White.copy(alpha = 0.08f) else extended.border
     val items = listOf(
         "MODULE_NOT_FOUND" to "Paket npm belum terpasang atau path import file lokal salah.",
         "SYNTAX_ERROR" to "Salah tanda kurung, koma, atau import ES Module tanpa \"type\": \"module\".",
@@ -3859,10 +4002,8 @@ private fun SupportedPatternsReferenceCard() {
         "EACCES" to "Izin akses ditolak pada folder cache/file atau saat memanggil binary yang tidak tersedia."
     )
 
-    Surface(
-        color = extended.surface,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, extended.border),
+    GlassCard(
+        shape = RoundedCornerShape(24.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -3888,7 +4029,7 @@ private fun SupportedPatternsReferenceCard() {
                     )
                 }
                 if (index < items.lastIndex) {
-                    HorizontalDivider(thickness = 1.dp, color = extended.border)
+                    HorizontalDivider(thickness = 1.dp, color = dividerColor)
                 }
             }
         }
@@ -3929,10 +4070,8 @@ private fun EmptyStateCard(
     description: String
 ) {
     val extended = LocalRunThemeTokens.colors
-    Surface(
-        color = extended.surfaceMuted,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, extended.border),
+    GlassCard(
+        shape = RoundedCornerShape(24.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -3961,27 +4100,27 @@ private fun StatusPill(
 ) {
     val extended = LocalRunThemeTokens.colors
     val bg = when {
-        isError -> extended.errorSurface
-        isActive -> extended.runningSurface
-        else -> extended.surface
+        isError -> extended.errorSurface.copy(alpha = if (extended.isDark) 0.78f else 0.90f)
+        isActive -> extended.runningSurface.copy(alpha = if (extended.isDark) 0.78f else 0.90f)
+        else -> extended.surfaceElevated
     }
-    val border = when {
-        isError -> extended.errorBorder
-        isActive -> extended.runningBorder
-        else -> extended.border
-    }
-    val dot = when {
+    val accent = when {
         isError -> extended.error
         isActive -> extended.running
-        else -> extended.textTertiary
+        else -> null
     }
+    val dot = accent ?: extended.textTertiary
 
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
+            .clip(CircleShape)
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(999.dp))
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .border(
+                width = 1.dp,
+                brush = glassBorderBrush(isDark = extended.isDark, accentColor = accent),
+                shape = CircleShape
+            )
+            .padding(horizontal = 11.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -4012,9 +4151,9 @@ private fun FixedMonoBadge(
     Box(
         modifier = Modifier
             .width(width)
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(6.dp))
+            .border(1.dp, border, RoundedCornerShape(10.dp))
             .padding(vertical = verticalPadding, horizontal = 4.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -4038,10 +4177,10 @@ private fun MonoBadge(
 ) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(5.dp))
+            .clip(RoundedCornerShape(8.dp))
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(5.dp))
-            .padding(horizontal = 7.dp, vertical = 2.dp),
+            .border(1.dp, border, RoundedCornerShape(8.dp))
+            .padding(horizontal = 8.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -4061,13 +4200,13 @@ private fun CompactMetaChip(
 ) {
     val extended = LocalRunThemeTokens.colors
     val baseModifier = Modifier
-        .clip(RoundedCornerShape(5.dp))
+        .clip(CircleShape)
         .background(extended.surfaceMuted)
-        .border(1.dp, extended.border, RoundedCornerShape(5.dp))
+        .border(1.dp, extended.border, CircleShape)
     val clickableModifier = if (onClick != null) baseModifier.clickable(onClick = onClick) else baseModifier
 
     Box(
-        modifier = clickableModifier.padding(horizontal = 7.dp, vertical = 2.dp),
+        modifier = clickableModifier.padding(horizontal = 8.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(

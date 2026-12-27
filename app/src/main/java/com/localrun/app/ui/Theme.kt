@@ -49,55 +49,71 @@ object LocalRunDarkPalette {
     val WarningSurface = Color(0xFF241F16)
     val WarningBorder = Color(0xFF423725)
 
-    val ConsoleBackground = Color(0xFF0D0E0C)
-    val ConsoleStdout = Color(0xFFDADAD3)
-    val ConsoleStderr = Color(0xFFD0837C)
-    val ConsoleSystem = Color(0xFF8C9286)
+    val ConsoleBackground = Color(0xCC0A0B0A)
+    val ConsoleStdout = Color(0xFFE1E2DC)
+    val ConsoleStderr = Color(0xFFD88981)
+    val ConsoleSystem = Color(0xFF969C91)
 
-    val NavIndicator = Color(0xFF2C2E28)
-    val SnackbarBg = Color(0xFF262823)
+    val GlassSurface = Color(0x8C1D1F21)
+    val GlassSurfaceFallback = Color(0xD9191B1D)
+    val GlassBarTint = Color(0xA61A1C1F)
+    val GlassBarFallback = Color(0xEB16181A)
+    val GlassBorderTop = Color(0x47FFFFFF)
+    val GlassBorderBottom = Color(0x21FFFFFF)
+    val GlassSheenTop = Color(0x16FFFFFF)
+
+    val NavIndicator = Color(0x2EFFFFFF)
+    val SnackbarBg = Color(0xE6222426)
     val SnackbarFg = Color(0xFFF2F2EF)
 }
 
 /**
- * Palet warna Light Matte Editorial.
- * Kertas hangat matte dengan kontras tajam dan aksen monokrom.
+ * Palet warna Light Matte Editorial dengan aksen kaca frosted bersih.
+ * Kertas alabaster hangat matte dengan kontras tajam dan aksen monokrom.
  */
 object LocalRunLightPalette {
-    val Background = Color(0xFFF4F4F0)
+    val Background = Color(0xFFEFEFF2)
     val Surface = Color(0xFFFFFFFF)
-    val SurfaceElevated = Color(0xFFEBEBE5)
-    val SurfaceMuted = Color(0xFFF8F8F4)
+    val SurfaceElevated = Color(0x99FFFFFF)
+    val SurfaceMuted = Color(0x80F6F6F8)
 
-    val Border = Color(0xFFE2E2DC)
-    val BorderStrong = Color(0xFFCDCDC5)
+    val Border = Color(0x1F16181D)
+    val BorderStrong = Color(0x3816181D)
 
-    val TextPrimary = Color(0xFF141512)
-    val TextSecondary = Color(0xFF62635E)
-    val TextTertiary = Color(0xFF82837D)
-    val TextOnAccent = Color(0xFFF4F4F0)
+    val TextPrimary = Color(0xFF141517)
+    val TextSecondary = Color(0xFF4F5258)
+    val TextTertiary = Color(0xFF6F737A)
+    val TextOnAccent = Color(0xFFF7F7F5)
 
     // Status kalem (matte, kontras di background terang)
-    val Running = Color(0xFF2F6E3E)
-    val RunningSurface = Color(0xFFEAF3EC)
-    val RunningBorder = Color(0xFFBFD7C4)
+    val Running = Color(0xFF28693A)
+    val RunningSurface = Color(0xBFEAF3EC)
+    val RunningBorder = Color(0xFF9EC4A7)
 
-    val Error = Color(0xFFA83B33)
-    val ErrorSurface = Color(0xFFF9ECEB)
-    val ErrorBorder = Color(0xFFE5C1BE)
+    val Error = Color(0xFFA2342C)
+    val ErrorSurface = Color(0xCCF9ECEB)
+    val ErrorBorder = Color(0xFFDCACA8)
 
-    val Warning = Color(0xFF8A651E)
-    val WarningSurface = Color(0xFFF7F0E0)
-    val WarningBorder = Color(0xFFE0CEA5)
+    val Warning = Color(0xFF835E16)
+    val WarningSurface = Color(0xCCF7F0E0)
+    val WarningBorder = Color(0xFFD8C293)
 
-    val ConsoleBackground = Color(0xFFEAEAE3)
-    val ConsoleStdout = Color(0xFF1C1D1A)
-    val ConsoleStderr = Color(0xFF9E322B)
-    val ConsoleSystem = Color(0xFF5C6158)
+    val ConsoleBackground = Color(0xBFE4E6EB)
+    val ConsoleStdout = Color(0xFF1A1C1E)
+    val ConsoleStderr = Color(0xFF962E27)
+    val ConsoleSystem = Color(0xFF4F545A)
 
-    val NavIndicator = Color(0xFFE2E2DA)
-    val SnackbarBg = Color(0xFF1B1C19)
-    val SnackbarFg = Color(0xFFF2F2EF)
+    val GlassSurface = Color(0xA6FFFFFF)
+    val GlassSurfaceFallback = Color(0xE0FFFFFF)
+    val GlassBarTint = Color(0xBDFFFFFF)
+    val GlassBarFallback = Color(0xF0FBFBFD)
+    val GlassBorderTop = Color(0xE6FFFFFF)
+    val GlassBorderBottom = Color(0x8FFFFFFF)
+    val GlassSheenTop = Color(0x66FFFFFF)
+
+    val NavIndicator = Color(0xCCFFFFFF)
+    val SnackbarBg = Color(0xEB1B1D20)
+    val SnackbarFg = Color(0xFFF5F5F7)
 }
 
 @Immutable
@@ -126,6 +142,13 @@ data class LocalRunExtendedColors(
     val consoleStdout: Color,
     val consoleStderr: Color,
     val consoleSystem: Color,
+    val glassSurface: Color,
+    val glassSurfaceFallback: Color,
+    val glassBarTint: Color,
+    val glassBarFallback: Color,
+    val glassBorderTop: Color,
+    val glassBorderBottom: Color,
+    val glassSheenTop: Color,
     val navIndicator: Color,
     val snackbarBg: Color,
     val snackbarFg: Color
@@ -156,6 +179,13 @@ private val DarkExtendedColors = LocalRunExtendedColors(
     consoleStdout = LocalRunDarkPalette.ConsoleStdout,
     consoleStderr = LocalRunDarkPalette.ConsoleStderr,
     consoleSystem = LocalRunDarkPalette.ConsoleSystem,
+    glassSurface = LocalRunDarkPalette.GlassSurface,
+    glassSurfaceFallback = LocalRunDarkPalette.GlassSurfaceFallback,
+    glassBarTint = LocalRunDarkPalette.GlassBarTint,
+    glassBarFallback = LocalRunDarkPalette.GlassBarFallback,
+    glassBorderTop = LocalRunDarkPalette.GlassBorderTop,
+    glassBorderBottom = LocalRunDarkPalette.GlassBorderBottom,
+    glassSheenTop = LocalRunDarkPalette.GlassSheenTop,
     navIndicator = LocalRunDarkPalette.NavIndicator,
     snackbarBg = LocalRunDarkPalette.SnackbarBg,
     snackbarFg = LocalRunDarkPalette.SnackbarFg
@@ -186,6 +216,13 @@ private val LightExtendedColors = LocalRunExtendedColors(
     consoleStdout = LocalRunLightPalette.ConsoleStdout,
     consoleStderr = LocalRunLightPalette.ConsoleStderr,
     consoleSystem = LocalRunLightPalette.ConsoleSystem,
+    glassSurface = LocalRunLightPalette.GlassSurface,
+    glassSurfaceFallback = LocalRunLightPalette.GlassSurfaceFallback,
+    glassBarTint = LocalRunLightPalette.GlassBarTint,
+    glassBarFallback = LocalRunLightPalette.GlassBarFallback,
+    glassBorderTop = LocalRunLightPalette.GlassBorderTop,
+    glassBorderBottom = LocalRunLightPalette.GlassBorderBottom,
+    glassSheenTop = LocalRunLightPalette.GlassSheenTop,
     navIndicator = LocalRunLightPalette.NavIndicator,
     snackbarBg = LocalRunLightPalette.SnackbarBg,
     snackbarFg = LocalRunLightPalette.SnackbarFg
@@ -351,9 +388,9 @@ private val LocalRunLightColorScheme: ColorScheme = lightColorScheme(
 )
 
 private val LocalRunShapes = Shapes(
-    small = RoundedCornerShape(6.dp),
-    medium = RoundedCornerShape(10.dp),
-    large = RoundedCornerShape(12.dp)
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(20.dp),
+    large = RoundedCornerShape(24.dp)
 )
 
 object LocalRunThemeTokens {
