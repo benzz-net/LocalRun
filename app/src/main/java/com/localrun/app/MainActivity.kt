@@ -370,7 +370,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun applySystemBarAppearance(dark: Boolean) {
-        val barColor = android.graphics.Color.parseColor(if (dark) "#0D0E0D" else "#EFEFF2")
+        val barColor = android.graphics.Color.parseColor(if (dark) "#111210" else "#F1F0E8")
         window.statusBarColor = barColor
         window.navigationBarColor = barColor
         WindowCompat.getInsetsController(window, window.decorView).apply {

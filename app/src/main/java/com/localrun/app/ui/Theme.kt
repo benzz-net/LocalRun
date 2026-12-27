@@ -25,18 +25,18 @@ import androidx.compose.ui.unit.sp
 object LocalRunDarkPalette {
     val Background = Color(0xFF111210)
     val Surface = Color(0xFF1B1C19)
-    val SurfaceElevated = Color(0xFF232420)
-    val SurfaceMuted = Color(0xFF161714)
+    val SurfaceElevated = Color(0x14FFFFFF)
+    val SurfaceMuted = Color(0x0DFFFFFF)
 
-    val Border = Color(0xFF2A2B27)
-    val BorderStrong = Color(0xFF3A3C36)
+    val Border = Color(0x1FFFFFFF)
+    val BorderStrong = Color(0x38FFFFFF)
 
-    val TextPrimary = Color(0xFFF2F2EF)
-    val TextSecondary = Color(0xFF9A9B95)
+    val TextPrimary = Color(0xFFF1F0E8)
+    val TextSecondary = Color(0xFF92948C)
     val TextTertiary = Color(0xFF6E706A)
     val TextOnAccent = Color(0xFF111210)
 
-    // Status kalem (matte)
+    // Status kalem (matte monochrome-friendly)
     val Running = Color(0xFF6B9975)
     val RunningSurface = Color(0xFF19221B)
     val RunningBorder = Color(0xFF2E4032)
@@ -49,41 +49,42 @@ object LocalRunDarkPalette {
     val WarningSurface = Color(0xFF241F16)
     val WarningBorder = Color(0xFF423725)
 
-    val ConsoleBackground = Color(0xCC0A0B0A)
-    val ConsoleStdout = Color(0xFFE1E2DC)
+    val ConsoleBackground = Color(0xB80B0C0A)
+    val ConsoleStdout = Color(0xFFE7E6DE)
     val ConsoleStderr = Color(0xFFD88981)
-    val ConsoleSystem = Color(0xFF969C91)
+    val ConsoleSystem = Color(0xFF92948C)
 
-    val GlassSurface = Color(0x8C1D1F21)
-    val GlassSurfaceFallback = Color(0xD9191B1D)
-    val GlassBarTint = Color(0xA61A1C1F)
-    val GlassBarFallback = Color(0xEB16181A)
-    val GlassBorderTop = Color(0x47FFFFFF)
-    val GlassBorderBottom = Color(0x21FFFFFF)
-    val GlassSheenTop = Color(0x16FFFFFF)
+    // Glass tokens: sangat tipis & tembus pandang (fill white 0.05..0.10 via vertical gradient di GlassComponents)
+    val GlassSurface = Color(0x0DFFFFFF)
+    val GlassSurfaceFallback = Color(0xD9191A17)
+    val GlassBarTint = Color(0x5E141512)
+    val GlassBarFallback = Color(0xEB151613)
+    val GlassBorderTop = Color(0x59FFFFFF)     // ~0.35f specular kiri-atas
+    val GlassBorderBottom = Color(0x2EFFFFFF)  // ~0.18f pantulan kanan-bawah
+    val GlassSheenTop = Color(0x0EFFFFFF)      // tambahan sheen atas (total ~0.10f)
 
-    val NavIndicator = Color(0x2EFFFFFF)
-    val SnackbarBg = Color(0xE6222426)
-    val SnackbarFg = Color(0xFFF2F2EF)
+    val NavIndicator = Color(0x24FFFFFF)
+    val SnackbarBg = Color(0xE61F201D)
+    val SnackbarFg = Color(0xFFF1F0E8)
 }
 
 /**
- * Palet warna Light Matte Editorial dengan aksen kaca frosted bersih.
- * Kertas alabaster hangat matte dengan kontras tajam dan aksen monokrom.
+ * Palet warna Light Matte Editorial dengan aksen kaca frosted warm-neutral.
+ * Kertas warm white (#F1F0E8) tanpa nuansa biru/ungu/neon dengan kontras tajam.
  */
 object LocalRunLightPalette {
-    val Background = Color(0xFFEFEFF2)
-    val Surface = Color(0xFFFFFFFF)
-    val SurfaceElevated = Color(0x99FFFFFF)
-    val SurfaceMuted = Color(0x80F6F6F8)
+    val Background = Color(0xFFF1F0E8)
+    val Surface = Color(0xFFFAF9F4)
+    val SurfaceElevated = Color(0x80FFFFFF)
+    val SurfaceMuted = Color(0x59FFFFFF)
 
-    val Border = Color(0x1F16181D)
-    val BorderStrong = Color(0x3816181D)
+    val Border = Color(0x1C111210)
+    val BorderStrong = Color(0x33111210)
 
-    val TextPrimary = Color(0xFF141517)
-    val TextSecondary = Color(0xFF4F5258)
-    val TextTertiary = Color(0xFF6F737A)
-    val TextOnAccent = Color(0xFFF7F7F5)
+    val TextPrimary = Color(0xFF111210)
+    val TextSecondary = Color(0xFF5A5C56)
+    val TextTertiary = Color(0xFF767871)
+    val TextOnAccent = Color(0xFFF1F0E8)
 
     // Status kalem (matte, kontras di background terang)
     val Running = Color(0xFF28693A)
@@ -98,22 +99,23 @@ object LocalRunLightPalette {
     val WarningSurface = Color(0xCCF7F0E0)
     val WarningBorder = Color(0xFFD8C293)
 
-    val ConsoleBackground = Color(0xBFE4E6EB)
-    val ConsoleStdout = Color(0xFF1A1C1E)
+    val ConsoleBackground = Color(0xB8E6E5DC)
+    val ConsoleStdout = Color(0xFF151614)
     val ConsoleStderr = Color(0xFF962E27)
-    val ConsoleSystem = Color(0xFF4F545A)
+    val ConsoleSystem = Color(0xFF5A5C56)
 
-    val GlassSurface = Color(0xA6FFFFFF)
-    val GlassSurfaceFallback = Color(0xE0FFFFFF)
-    val GlassBarTint = Color(0xBDFFFFFF)
-    val GlassBarFallback = Color(0xF0FBFBFD)
-    val GlassBorderTop = Color(0xE6FFFFFF)
-    val GlassBorderBottom = Color(0x8FFFFFFF)
-    val GlassSheenTop = Color(0x66FFFFFF)
+    // Glass tokens: putih transparan lembut 0.45..0.65 via vertical gradient di GlassComponents
+    val GlassSurface = Color(0x73FFFFFF)       // 0.45f base
+    val GlassSurfaceFallback = Color(0xE0FBFBF7)
+    val GlassBarTint = Color(0x8CFFFFFF)       // ~0.55f translucent floating bar
+    val GlassBarFallback = Color(0xF0F9F8F2)
+    val GlassBorderTop = Color(0xEBFFFFFF)     // bright crisp rim
+    val GlassBorderBottom = Color(0x99FFFFFF)
+    val GlassSheenTop = Color(0x5CFFFFFF)      // ~0.36f sheen atas (total ~0.65f)
 
-    val NavIndicator = Color(0xCCFFFFFF)
-    val SnackbarBg = Color(0xEB1B1D20)
-    val SnackbarFg = Color(0xFFF5F5F7)
+    val NavIndicator = Color(0xB8FFFFFF)
+    val SnackbarBg = Color(0xEB1B1C19)
+    val SnackbarFg = Color(0xFFF1F0E8)
 }
 
 @Immutable

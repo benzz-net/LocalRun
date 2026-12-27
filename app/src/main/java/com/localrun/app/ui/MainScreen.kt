@@ -117,8 +117,8 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-private val IMPORT_BADGE_WIDTH: Dp = 80.dp
-private val CARD_BADGE_WIDTH: Dp = 74.dp
+private val IMPORT_BADGE_WIDTH: Dp = 84.dp
+private val CARD_BADGE_WIDTH: Dp = 80.dp
 
 enum class LocalRunTab(val title: String, val icon: ImageVector) {
     PROJECTS("Projects", Icons.Default.List),
@@ -495,10 +495,12 @@ private fun EditorialTopBar(
 ) {
     val extended = LocalRunThemeTokens.colors
     GlassBar(
-        shape = RoundedCornerShape(bottomStart = 24.dp, bottomEnd = 24.dp),
-        blurRadius = 22.dp,
-        shadowElevation = 6.dp,
+        shape = RoundedCornerShape(bottomStart = 26.dp, bottomEnd = 26.dp),
+        blurRadius = 28.dp,
+        shadowElevation = 10.dp,
         useContentBlur = true,
+        topHighlight = false,
+        strongBorder = true,
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -533,15 +535,21 @@ private fun EditorialTopBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                val themeToggleShape = RoundedCornerShape(50)
+                val themeToggleFill = if (extended.isDark) {
+                    Color.White.copy(alpha = 0.08f)
+                } else {
+                    Color.White.copy(alpha = 0.56f)
+                }
                 Box(
                     modifier = Modifier
                         .size(36.dp)
-                        .clip(CircleShape)
-                        .background(extended.surfaceElevated)
+                        .clip(themeToggleShape)
+                        .background(themeToggleFill)
                         .border(
                             width = 1.dp,
-                            brush = glassBorderBrush(isDark = extended.isDark),
-                            shape = CircleShape
+                            brush = glassBorderBrush(isDark = extended.isDark, strong = true),
+                            shape = themeToggleShape
                         )
                         .clickable(onClick = onToggleTheme),
                     contentAlignment = Alignment.Center
@@ -583,14 +591,16 @@ private fun LocalRunBottomNav(
 ) {
     val extended = LocalRunThemeTokens.colors
     GlassBar(
-        shape = RoundedCornerShape(30.dp),
-        blurRadius = 28.dp,
-        shadowElevation = 18.dp,
+        shape = RoundedCornerShape(50),
+        blurRadius = 32.dp,
+        shadowElevation = 22.dp,
         useContentBlur = true,
+        topHighlight = true,
+        strongBorder = true,
         contentPadding = PaddingValues(6.dp),
         modifier = modifier
             .fillMaxWidth()
-            .height(64.dp)
+            .height(66.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxSize(),
@@ -607,7 +617,7 @@ private fun LocalRunBottomNav(
                     targetValue = if (selected) extended.textPrimary else extended.textSecondary,
                     label = "navFgColor"
                 )
-                val itemShape = RoundedCornerShape(24.dp)
+                val itemShape = RoundedCornerShape(50)
                 val iconVector = when (tab) {
                     LocalRunTab.PROJECTS -> Icons.Default.List
                     LocalRunTab.RUNNER -> LocalRunIcons.Terminal
@@ -624,7 +634,10 @@ private fun LocalRunBottomNav(
                             if (selected) {
                                 Modifier.border(
                                     width = 1.dp,
-                                    brush = glassBorderBrush(isDark = extended.isDark),
+                                    brush = glassBorderBrush(
+                                        isDark = extended.isDark,
+                                        strong = true
+                                    ),
                                     shape = itemShape
                                 )
                             } else {
@@ -678,10 +691,10 @@ private fun LocalRunBottomNav(
 private fun NotificationPermissionStrip(onRequestClick: () -> Unit) {
     val extended = LocalRunThemeTokens.colors
     GlassCard(
-        shape = RoundedCornerShape(18.dp),
-        tintColor = extended.warningSurface.copy(alpha = if (extended.isDark) 0.62f else 0.78f),
+        shape = RoundedCornerShape(20.dp),
+        tintColor = extended.warningSurface.copy(alpha = if (extended.isDark) 0.42f else 0.65f),
         borderAccent = extended.warning,
-        blurRadius = 20.dp,
+        blurRadius = 24.dp,
         useContentBlur = true,
         modifier = Modifier
             .fillMaxWidth()
@@ -1151,7 +1164,7 @@ private fun ProjectCard(
         else -> null
     }
     val cardTint = if (isRunning) {
-        if (extended.isDark) Color(0x9418221B) else Color(0xB8F1F8F3)
+        if (extended.isDark) Color(0xFF1F2B21).copy(alpha = 0.28f) else Color(0xFFE6F0E8).copy(alpha = 0.58f)
     } else {
         null
     }
@@ -2120,8 +2133,8 @@ private fun RunnerTab(
         runnerState.lastError?.let { error ->
             item {
                 GlassCard(
-                    shape = RoundedCornerShape(20.dp),
-                    tintColor = extended.errorSurface.copy(alpha = if (extended.isDark) 0.62f else 0.78f),
+                    shape = RoundedCornerShape(22.dp),
+                    tintColor = extended.errorSurface.copy(alpha = if (extended.isDark) 0.40f else 0.66f),
                     borderAccent = extended.error,
                     onClick = onOpenErrorGuide,
                     modifier = Modifier.fillMaxWidth()
@@ -3561,18 +3574,22 @@ private fun <T> SegmentedSwitch(
     compact: Boolean = false
 ) {
     val extended = LocalRunThemeTokens.colors
-    val outerShape = RoundedCornerShape(18.dp)
-    val innerShape = RoundedCornerShape(14.dp)
+    val pillShape = RoundedCornerShape(50)
     val containerColor = if (extended.isDark) {
-        Color(0x801B1D1F)
+        Color.White.copy(alpha = 0.06f)
     } else {
-        Color(0x99FFFFFF)
+        Color.White.copy(alpha = 0.50f)
+    }
+    val selectedFill = if (extended.isDark) {
+        Color.White.copy(alpha = 0.16f)
+    } else {
+        Color.White.copy(alpha = 0.84f)
     }
     Row(
         modifier = Modifier
-            .clip(outerShape)
+            .clip(pillShape)
             .background(containerColor)
-            .border(1.dp, glassBorderBrush(isDark = extended.isDark), outerShape)
+            .border(1.dp, glassBorderBrush(isDark = extended.isDark, strong = true), pillShape)
             .padding(3.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
@@ -3580,8 +3597,19 @@ private fun <T> SegmentedSwitch(
             val isSelected = item == selected
             Box(
                 modifier = Modifier
-                    .clip(innerShape)
-                    .background(if (isSelected) extended.textPrimary else Color.Transparent)
+                    .clip(pillShape)
+                    .background(if (isSelected) selectedFill else Color.Transparent)
+                    .then(
+                        if (isSelected) {
+                            Modifier.border(
+                                width = 1.dp,
+                                brush = glassBorderBrush(isDark = extended.isDark, strong = true),
+                                shape = pillShape
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
                     .clickable { onSelect(item) }
                     .padding(
                         horizontal = if (compact) 11.dp else 14.dp,
@@ -3592,7 +3620,7 @@ private fun <T> SegmentedSwitch(
                 Text(
                     text = labelProvider(item),
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (isSelected) extended.textOnAccent else extended.textSecondary,
+                    color = if (isSelected) extended.textPrimary else extended.textSecondary,
                     fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1
                 )
@@ -3608,18 +3636,22 @@ private fun ViewportToggleChip(
     onClick: () -> Unit
 ) {
     val extended = LocalRunThemeTokens.colors
-    val chipShape = CircleShape
+    val chipShape = RoundedCornerShape(50)
+    val fill = when {
+        selected && extended.isDark -> Color.White.copy(alpha = 0.18f)
+        selected -> Color.White.copy(alpha = 0.88f)
+        extended.isDark -> Color.White.copy(alpha = 0.06f)
+        else -> Color.White.copy(alpha = 0.45f)
+    }
     Box(
         modifier = Modifier
             .clip(chipShape)
-            .background(
-                if (selected) extended.textPrimary else extended.surfaceElevated
-            )
+            .background(fill)
             .border(
                 width = 1.dp,
                 brush = glassBorderBrush(
                     isDark = extended.isDark,
-                    accentColor = if (selected) extended.textPrimary else null
+                    strong = selected
                 ),
                 shape = chipShape
             )
@@ -3629,7 +3661,7 @@ private fun ViewportToggleChip(
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (selected) extended.textOnAccent else extended.textSecondary,
+            color = if (selected) extended.textPrimary else extended.textSecondary,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
         )
     }
@@ -3841,8 +3873,8 @@ private fun ErrorDetailCard(
     val isWarning = error.severity.equals("warning", ignoreCase = true)
     val accent = if (isWarning) extended.warning else extended.error
     val tint = when {
-        highlighted && isWarning -> extended.warningSurface.copy(alpha = if (extended.isDark) 0.62f else 0.78f)
-        highlighted -> extended.errorSurface.copy(alpha = if (extended.isDark) 0.62f else 0.78f)
+        highlighted && isWarning -> extended.warningSurface.copy(alpha = if (extended.isDark) 0.40f else 0.66f)
+        highlighted -> extended.errorSurface.copy(alpha = if (extended.isDark) 0.40f else 0.66f)
         else -> null
     }
     val borderColor = when {
@@ -4099,10 +4131,12 @@ private fun StatusPill(
     isError: Boolean
 ) {
     val extended = LocalRunThemeTokens.colors
+    val pillShape = RoundedCornerShape(50)
     val bg = when {
-        isError -> extended.errorSurface.copy(alpha = if (extended.isDark) 0.78f else 0.90f)
-        isActive -> extended.runningSurface.copy(alpha = if (extended.isDark) 0.78f else 0.90f)
-        else -> extended.surfaceElevated
+        isError -> extended.errorSurface.copy(alpha = if (extended.isDark) 0.52f else 0.72f)
+        isActive -> extended.runningSurface.copy(alpha = if (extended.isDark) 0.52f else 0.72f)
+        extended.isDark -> Color.White.copy(alpha = 0.08f)
+        else -> Color.White.copy(alpha = 0.58f)
     }
     val accent = when {
         isError -> extended.error
@@ -4113,12 +4147,16 @@ private fun StatusPill(
 
     Row(
         modifier = Modifier
-            .clip(CircleShape)
+            .clip(pillShape)
             .background(bg)
             .border(
                 width = 1.dp,
-                brush = glassBorderBrush(isDark = extended.isDark, accentColor = accent),
-                shape = CircleShape
+                brush = glassBorderBrush(
+                    isDark = extended.isDark,
+                    accentColor = accent,
+                    strong = true
+                ),
+                shape = pillShape
             )
             .padding(horizontal = 11.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -4133,7 +4171,7 @@ private fun StatusPill(
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = if (isActive || isError) dot else extended.textSecondary,
+            color = if (isActive || isError) dot else extended.textPrimary,
             fontWeight = FontWeight.Medium
         )
     }
@@ -4148,13 +4186,31 @@ private fun FixedMonoBadge(
     border: Color,
     verticalPadding: Dp = 4.dp
 ) {
+    val extended = LocalRunThemeTokens.colors
+    val pillShape = RoundedCornerShape(50)
+    val isStatusAccent = tint != extended.textPrimary && tint != extended.textTertiary && tint != extended.textSecondary
+    val resolvedBg = if (isStatusAccent) {
+        bg.copy(alpha = if (extended.isDark) 0.45f else 0.68f)
+    } else if (extended.isDark) {
+        Color.White.copy(alpha = 0.08f)
+    } else {
+        Color.White.copy(alpha = 0.58f)
+    }
     Box(
         modifier = Modifier
             .width(width)
-            .clip(RoundedCornerShape(10.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(10.dp))
-            .padding(vertical = verticalPadding, horizontal = 4.dp),
+            .clip(pillShape)
+            .background(resolvedBg)
+            .border(
+                width = 1.dp,
+                brush = glassBorderBrush(
+                    isDark = extended.isDark,
+                    accentColor = if (isStatusAccent) tint else null,
+                    strong = true
+                ),
+                shape = pillShape
+            )
+            .padding(vertical = verticalPadding, horizontal = 6.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -4175,12 +4231,30 @@ private fun MonoBadge(
     bg: Color,
     border: Color
 ) {
+    val extended = LocalRunThemeTokens.colors
+    val pillShape = RoundedCornerShape(50)
+    val isStatusAccent = tint != extended.textPrimary && tint != extended.textSecondary && tint != extended.textTertiary
+    val resolvedBg = if (isStatusAccent) {
+        bg.copy(alpha = if (extended.isDark) 0.48f else 0.72f)
+    } else if (extended.isDark) {
+        Color.White.copy(alpha = 0.08f)
+    } else {
+        Color.White.copy(alpha = 0.56f)
+    }
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(8.dp))
-            .padding(horizontal = 8.dp, vertical = 3.dp),
+            .clip(pillShape)
+            .background(resolvedBg)
+            .border(
+                width = 1.dp,
+                brush = glassBorderBrush(
+                    isDark = extended.isDark,
+                    accentColor = if (isStatusAccent) tint else null,
+                    strong = false
+                ),
+                shape = pillShape
+            )
+            .padding(horizontal = 9.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -4199,14 +4273,24 @@ private fun CompactMetaChip(
     onClick: (() -> Unit)?
 ) {
     val extended = LocalRunThemeTokens.colors
+    val pillShape = RoundedCornerShape(50)
+    val fill = if (extended.isDark) {
+        Color.White.copy(alpha = 0.06f)
+    } else {
+        Color.White.copy(alpha = 0.50f)
+    }
     val baseModifier = Modifier
-        .clip(CircleShape)
-        .background(extended.surfaceMuted)
-        .border(1.dp, extended.border, CircleShape)
+        .clip(pillShape)
+        .background(fill)
+        .border(
+            width = 1.dp,
+            brush = glassBorderBrush(isDark = extended.isDark),
+            shape = pillShape
+        )
     val clickableModifier = if (onClick != null) baseModifier.clickable(onClick = onClick) else baseModifier
 
     Box(
-        modifier = clickableModifier.padding(horizontal = 8.dp, vertical = 3.dp),
+        modifier = clickableModifier.padding(horizontal = 9.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
